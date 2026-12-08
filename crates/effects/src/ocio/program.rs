@@ -2,7 +2,7 @@ use super::cdl::Cdl;
 use super::effects::{DISPLAYS, cdl_from_params, custom_xf, looks, parse_looks, profile, space_at};
 use super::lut::{FileXform, load_file};
 use super::space::{ACES_CCT, D65, IDENTITY, Space, Tf, Xform, matrix};
-use super::*;
+use super::{Arc, EffectCtx, Lut, invert, mul};
 
 // ---- Colour programs (the GPU compositor's colour-management kernels)
 
@@ -60,7 +60,7 @@ fn file_ops(x: &FileXform, interp: u32, inverse: bool, ccc_id: &str, ops: &mut V
             ops.push(ColorOp::Cdl { cdl, clamp: true, inverse });
         }
         FileXform::Lut { lut, shaper } => {
-            ops.push(ColorOp::Lut { lut: Arc::new(lut.clone()), shaper: shaper.clone().map(Arc::new), interp, inverse });
+            ops.push(ColorOp::Lut { lut: lut.clone(), shaper: shaper.clone(), interp, inverse });
         }
         FileXform::Matrix { m, offset } => matrix_ops(m, offset, inverse, ops),
     }

@@ -47,8 +47,19 @@ impl Env {
     fn of(s: &Session, cid: ItemId) -> Env {
         Env { time: s.time_of(cid), expr: s.expr.clone(), footage: s.footage.clone() }
     }
+    /// The evaluation context of `comp` in `proj` at the session's current time.
     fn ctx<'a>(&'a self, proj: &'a Project, cid: ItemId, comp: &'a Comp) -> EvalCtx<'a> {
-        EvalCtx { project: proj, comp_id: cid, comp, time: self.time, expr: self.expr.as_deref(), footage: Some(self.footage.as_ref()) }
+        EvalCtx {
+            project: proj,
+            comp_id: cid,
+            comp,
+            time: self.time,
+            expr: self.expr.as_deref(),
+            footage: Some(self.footage.as_ref()),
+            property_overrides: &[],
+            media_overrides: &[],
+            reads: None,
+        }
     }
 }
 
@@ -84,8 +95,6 @@ fn focus_distance(ctx: &EvalCtx, cam: &Layer) -> f64 {
     }
     st.zoom
 }
-
-// ---------------------------------------------------------------- stereo 3D rig
 
 /// Stereo rig settings (Stereo 3D Controls).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -268,7 +277,7 @@ fn stereo_rig(s: &mut Session, p: &Value) -> Result<Value> {
             set_expr(&mut cam, "cameraOptions/zoom", ze);
             cam.auto_orient = AutoOrient::TowardsPointOfInterest;
             let comp = proj.comp_mut(eid).ok_or(EngineError::NoComp)?;
-            comp.layers = vec![cam, nest];
+            comp.layers = vec![cam, nest].into();
             eye_comps.push(eid);
         }
         // The output comp: both eyes through 3D Glasses.
@@ -291,7 +300,7 @@ fn stereo_rig(s: &mut Session, p: &Value) -> Result<Value> {
             fxg.children.push(g.into());
         }
         let (lid, rid) = (left.id, right.id);
-        proj.comp_mut(oid).ok_or(EngineError::NoComp)?.layers = vec![left, right];
+        proj.comp_mut(oid).ok_or(EngineError::NoComp)?.layers = vec![left, right].into();
         st.project_selection = vec![oid];
         Ok(json!({
             "controls": ctl_id.0,
@@ -305,8 +314,6 @@ fn stereo_rig(s: &mut Session, p: &Value) -> Result<Value> {
     })?;
     Ok(r)
 }
-
-// ---------------------------------------------------------------- orbit null
 
 /// Create Orbit Null: a 3D null at the camera's point of interest becomes the camera's parent,
 /// so rotating the null orbits the camera around what it looks at.
@@ -351,8 +358,6 @@ fn orbit_null(s: &mut Session, p: &Value) -> Result<Value> {
     })?;
     Ok(r)
 }
-
-// ---------------------------------------------------------------- control light with camera
 
 /// Control Light with Camera: the light rides on the camera (parented at the camera's eye,
 /// shining where it looks). Again (or `on: false`) releases it where it is.
@@ -412,7 +417,7 @@ fn control_light(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"controlled": on, "camera": cam_id.0, "lights": lights.iter().map(|l| l.0).collect::<Vec<_>>()}))
 }
 
-// ---------------------------------------------------------------- cameras and lights from models
+// cameras and lights from models
 
 /// Model layers a "from 3D Model" command reads: `layers`/`layer`, else the selected model layers.
 fn model_layers(s: &Session, p: &Value, comp: &Comp, cmd: &str) -> Result<Vec<LayerId>> {
@@ -512,8 +517,6 @@ fn from_model(s: &mut Session, p: &Value, lights: bool) -> Result<Value> {
     })?;
     Ok(json!({"layers": made}))
 }
-
-// ---------------------------------------------------------------- environment background
 
 /// Create Environment Light Background Layer: a layer showing the environment light's image as
 /// the scene's backdrop (an equirectangular sky drawn through the camera).

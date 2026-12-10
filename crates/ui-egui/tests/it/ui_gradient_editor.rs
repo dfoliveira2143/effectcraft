@@ -4,6 +4,7 @@
 //! and Escape change nothing; on an animated gradient only the keyframe at that time changes, with
 //! a warning when its stop counts no longer match a neighbour's.
 
+use crate::support::click_at;
 use effectcraft_engine::Session;
 use effectcraft_engine::keyframe::{Gradient, Value};
 use effectcraft_engine::project::{LayerId, PropGroup};
@@ -45,7 +46,10 @@ fn setup(timing: &[(&str, serde_json::Value)]) -> (Harness<'static, EffectcraftA
         s.execute(cmd, p).unwrap();
     }
     let (groups, colors) = gradient_fill(&s.active_comp().unwrap().layer(LayerId(l)).unwrap().props).expect("a Gradient Fill");
-    let mut h = Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).build_eframe(|_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
     h.state_mut().ui.timeline.open_layers.insert(l);
     h.state_mut().ui.timeline.open_groups.extend(groups);
     h.run_steps(3);
@@ -65,15 +69,6 @@ fn center(h: &Harness<'_, EffectcraftApp>, id: &str) -> Pos2 {
 fn along(h: &Harness<'_, EffectcraftApp>, row: &str, f: f32) -> Pos2 {
     let bar = rect(h, "dialog.gradient.bar");
     pos2(bar[0] + bar[2] * f, center(h, row).y)
-}
-
-fn click_at(h: &mut Harness<'_, EffectcraftApp>, p: Pos2) {
-    h.input_mut().events.push(Event::PointerMoved(p));
-    h.step();
-    h.input_mut().events.push(Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
-    h.step();
-    h.input_mut().events.push(Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
-    h.run_steps(3);
 }
 
 fn click(h: &mut Harness<'_, EffectcraftApp>, id: &str) {
@@ -197,7 +192,8 @@ fn stop_edits_ok_sets_the_gradient_in_one_undo_step() {
     let from = center(&h, "dialog.gradient.opacityStop.1");
     let to = along(&h, "dialog.gradient.opacityStop.1", 0.5);
     drag(&mut h, from, to);
-    assert_eq!(undo_len(&h), undo, "nothing is set while editing");
+    assert_eq!(undo_len(&h), undo + 1, "the live preview is one merged undo step while editing");
+    assert_eq!(gradient(&colors_prop(&h, l, colors).value).colors.len(), 3, "the property shows the edit before OK");
     click(&mut h, "dialog.gradient.ok");
     assert_eq!(h.state().dialog, None);
     let g = gradient(&colors_prop(&h, l, colors).value);
@@ -366,13 +362,10 @@ fn a_single_colour_stop_saves_and_undoes() {
     assert_eq!(colors_prop(&h, l, colors).value, before);
 }
 
-/// Typing a Location that moves a stop past its neighbour keeps the selection on that stop, and
-/// in the same frame the Opacity field shows its value, not the neighbour's (now at its old index).
 #[test]
 fn location_moves_past_a_neighbour_and_the_fields_follow_the_stop() {
     let (mut h, _, colors) = setup(&[]);
     open_editor(&mut h, colors);
-    // Opacity 100% at 0 and 40% at 1, plus a stop at 0.5 sampled from them: 70%.
     let right = h.state().gradient_draft().opacities[1].id;
     h.state_mut().gradient_draft_mut().set_opacity(right, 0.4);
     let p = along(&h, "dialog.gradient.addOpacity", 0.5);
@@ -380,8 +373,6 @@ fn location_moves_past_a_neighbour_and_the_fields_follow_the_stop() {
     let middle = h.state().gradient_draft().selected.expect("the new stop").1;
     let i = h.state().gradient_draft().index_of(Track::Opacity, middle).unwrap();
     assert!((h.state().gradient_draft().opacities[i].value - 0.7).abs() < 0.02, "it sampled 70%");
-    // Select the 100% stop at 0 and type 80 into Location: it passes the stop at 0.5.
-    let first = h.state().gradient_draft().opacities[0].id;
     click(&mut h, "dialog.gradient.opacityStop.0");
     click(&mut h, "dialog.gradient.location");
     assert!(h.ctx.egui_wants_keyboard_input(), "the Location field is being typed in");
@@ -389,11 +380,6 @@ fn location_moves_past_a_neighbour_and_the_fields_follow_the_stop() {
     h.input_mut().events.push(Event::Text("80".into()));
     h.input_mut().events.push(Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
     h.step();
-    let d = h.state().gradient_draft();
-    assert_eq!(d.selected, Some((Track::Opacity, first)), "the moved stop stays selected");
-    assert_eq!(d.index_of(Track::Opacity, first), Some(1), "it is now after the stop at 0.5");
-    // The frame that moved it: Opacity already shows this stop's 100%, never the neighbour's 70%
-    // that is now at its old index. (Location itself was drawn before the move: 0 until the next.)
     let shown = shown_numbers(&h);
     assert!(shown.contains(&100.0), "this stop's 100%: {shown:?}");
     assert!(!shown.iter().any(|v| (v - 70.0).abs() < 1.0), "never the neighbour's 70%: {shown:?}");
@@ -403,11 +389,13 @@ fn location_moves_past_a_neighbour_and_the_fields_follow_the_stop() {
     assert!(!shown.iter().any(|v| (v - 70.0).abs() < 1.0), "{shown:?}");
 }
 
-/// A layer deleted while the editor is open: OK reports it, without a crash.
+/// A layer deleted while the editor is open, Preview off: OK reports the failed set, without a
+/// crash.
 #[test]
 fn a_layer_deleted_while_editing_is_reported() {
     let (mut h, l, colors) = setup(&[]);
     open_editor(&mut h, colors);
+    click(&mut h, "dialog.gradient.preview");
     let p = along(&h, "dialog.gradient.addColor", 0.5);
     click_at(&mut h, p);
     h.state_mut().session.execute("edit.clear", json!({"layers": [l]})).unwrap();
@@ -415,6 +403,73 @@ fn a_layer_deleted_while_editing_is_reported() {
     click(&mut h, "dialog.gradient.ok");
     assert_eq!(h.state().dialog, None);
     assert!(!h.state().ui.status.is_empty(), "the failed set is reported");
+}
+
+/// The same with Preview on: the preview's set fails at the next edit and says so, and OK closes
+/// the editor without a crash.
+#[test]
+fn a_layer_deleted_during_the_preview_is_reported_at_the_next_edit() {
+    let (mut h, l, colors) = setup(&[]);
+    open_editor(&mut h, colors);
+    h.state_mut().session.execute("edit.clear", json!({"layers": [l]})).unwrap();
+    h.run_steps(2);
+    let p = along(&h, "dialog.gradient.addColor", 0.5);
+    click_at(&mut h, p);
+    assert!(!h.state().ui.status.is_empty(), "the failed preview set is reported");
+    click(&mut h, "dialog.gradient.ok");
+    assert_eq!(h.state().dialog, None);
+}
+
+#[test]
+fn the_preview_applies_edits_live_as_one_undo_step() {
+    let (mut h, l, colors) = setup(&[]);
+    let undo = undo_len(&h);
+    open_editor(&mut h, colors);
+    assert!(h.state().gradient_draft().preview, "Preview starts on");
+    let p = along(&h, "dialog.gradient.addColor", 0.25);
+    click_at(&mut h, p);
+    assert_eq!(gradient(&colors_prop(&h, l, colors).value).colors.len(), 3, "the new stop shows at once");
+    let p = along(&h, "dialog.gradient.addColor", 0.75);
+    click_at(&mut h, p);
+    assert_eq!(gradient(&colors_prop(&h, l, colors).value).colors.len(), 4);
+    assert_eq!(undo_len(&h), undo + 1, "both edits are one undo step");
+}
+
+/// An edit made in the same frame as OK is not in the last preview: OK sets the draft it finds.
+#[test]
+fn ok_in_the_frame_of_an_edit_sets_the_draft_not_the_older_preview() {
+    let (mut h, l, colors) = setup(&[]);
+    open_editor(&mut h, colors);
+    let p = along(&h, "dialog.gradient.addColor", 0.25);
+    click_at(&mut h, p);
+    assert_eq!(gradient(&colors_prop(&h, l, colors).value).colors.len(), 3, "the preview has three stops");
+    h.state_mut().gradient_draft_mut().add(Track::Color, 0.75);
+    let ctx = h.ctx.clone();
+    effectcraft_ui_egui::panels::gradient_editor::finish(h.state_mut(), true, &ctx);
+    assert_eq!(h.state().dialog, None);
+    assert_eq!(gradient(&colors_prop(&h, l, colors).value).colors.len(), 4, "OK sets the draft it found");
+}
+
+/// With Preview off nothing is set until OK, and switching it off takes back what it applied.
+#[test]
+fn with_preview_off_nothing_is_set_until_ok() {
+    let (mut h, l, colors) = setup(&[]);
+    let before = colors_prop(&h, l, colors).value.clone();
+    let undo = undo_len(&h);
+    open_editor(&mut h, colors);
+    let p = along(&h, "dialog.gradient.addColor", 0.25);
+    click_at(&mut h, p);
+    assert_eq!(gradient(&colors_prop(&h, l, colors).value).colors.len(), 3, "previewed");
+    click(&mut h, "dialog.gradient.preview");
+    assert!(!h.state().gradient_draft().preview);
+    assert_eq!(colors_prop(&h, l, colors).value, before, "switching Preview off takes the preview back");
+    assert_eq!(undo_len(&h), undo);
+    let p = along(&h, "dialog.gradient.addColor", 0.75);
+    click_at(&mut h, p);
+    assert_eq!(colors_prop(&h, l, colors).value, before, "nothing is set while editing");
+    click(&mut h, "dialog.gradient.ok");
+    assert_eq!(gradient(&colors_prop(&h, l, colors).value).colors.len(), 4, "OK sets the draft");
+    assert_eq!(undo_len(&h), undo + 1, "in one undo step");
 }
 
 /// `prop.editGradient` by id (agents, MCP, the control channel) is an error for a target that

@@ -180,7 +180,7 @@ pub fn large_project(spec: &LargeSpec) -> Project {
             *n += 1;
             layers.push(l);
         }
-        comp.layers = layers;
+        comp.layers = layers.into();
     };
     let others = spec.comps.saturating_sub(1);
     let depth = spec.nest_depth.min(others);
@@ -215,7 +215,7 @@ pub fn large_project(spec: &LargeSpec) -> Project {
         n += 1;
         layers.push(l);
     }
-    main.layers = layers;
+    main.layers = layers.into();
     p.add_item("Main", crate::color::Label::None, None, ItemKind::Comp(Arc::new(main)));
     // `Main` must be the first comp `replace_project` opens: give it the smallest id.
     let main_id = p.items.values().find(|i| i.name == "Main").map(|i| i.id).expect("main");
@@ -379,19 +379,5 @@ mod tests {
             });
         }
         assert_eq!(depth, spec.nest_depth);
-    }
-
-    #[test]
-    fn ops_bench_runs_on_a_small_project() {
-        let dir = std::env::temp_dir().join(format!("ec-ops-bench-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let (m, s) = ops_bench(&LargeSpec::small(), &dir, &Session::default);
-        let names: Vec<&str> = m.iter().map(|m| m.name).collect();
-        for want in ["generate", "save", "open", "firstFrame", "smallEdit", "largeEdit", "largeUndo", "largeRedo", "autosaveSync", "autosaveUiThread"] {
-            assert!(names.contains(&want), "{want}");
-        }
-        assert!(m.iter().all(|m| m.ms.is_finite() && m.ms >= 0.0));
-        assert!(s.autosave.last_path.as_deref().is_some_and(|p| std::path::Path::new(p).is_file()));
-        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -46,11 +46,9 @@ fn summary(s: &mut Session, _: &Value) -> Result<Value> {
                 o["layers"] = json!(c.layers.len());
                 o["frameRate"] = json!(c.frame_rate.as_f64());
             }
-            // Footage that shows no picture although its file is there (a codec or profile the
-            // decoders lack): why, so an agent can tell the user.
-            if let ItemKind::Footage(f) = &i.kind
-                && let Some(why) = s.footage.problem(f)
-            {
+            // Include offline originals and unused proxies in the inventory reported to agents.
+            o["missing"] = json!(i.has_missing_footage());
+            if let Some(why) = s.footage.item_problem(i).or_else(|| crate::render::missing_item_problem(i)) {
                 o["problem"] = json!(why);
             }
             o
@@ -88,7 +86,14 @@ fn comp_info(s: &mut Session, p: &Value) -> Result<Value> {
         "workArea": [c.work_area.0.seconds(), c.work_area.1.seconds()], "background": c.background,
         "preserveFrameRate": c.preserve_frame_rate, "preserveResolution": c.preserve_resolution,
         "resolution": c.resolution.label(), "resolutionFactor": c.resolution.factor(),
-        "layers": c.layers.iter().enumerate().map(|(i, l)| layer_json(l, i + 1)).collect::<Vec<_>>(),
+        "layers": c.layers.iter().enumerate().map(|(i, l)| {
+            let mut j = layer_json(l, i + 1);
+            // A template instance (precomp with Essential Properties): its identity.
+            if let Some(n) = s.project.instance_ids.get(cid, l.id) {
+                j["instance"] = json!(n);
+            }
+            j
+        }).collect::<Vec<_>>(),
     }))
 }
 
@@ -128,6 +133,9 @@ fn group_json(g: &PropGroup, path: &str, l: &Layer, t: effectcraft_time::Tick, d
                         }
                         if let Some(e) = &p.expr {
                             o["expression"] = json!(e.text);
+                        }
+                        if let Some(opts) = l.popup_options(p) {
+                            o["options"] = super::popup_options(&opts);
                         }
                         o
                     }

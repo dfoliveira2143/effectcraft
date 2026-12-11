@@ -1,4 +1,4 @@
-use super::*;
+use super::{Deserialize, ItemId, Layer, LayerId, Serialize, Tick, Uid, commands, mask_track, media_browser, roto, viewer};
 
 /// A keyframe reference: layer, property uid, key time (layer time).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -27,6 +27,11 @@ pub struct KeyClip {
     pub path: String,
     /// Keys with times relative to the earliest copied key (layer time).
     pub keys: Vec<effectcraft_keyframe::Keyframe>,
+    /// Set by Paste Reversed Keyframes on the mirrored copy it pastes: the keys' sides are already
+    /// swapped, and `keys.paste` still has to flip the signs of the ease speeds for the property
+    /// each key lands in, which may be of another kind than the source.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mirrored: bool,
 }
 
 /// A selected mask vertex: layer, mask group uid, vertex index.
@@ -86,14 +91,24 @@ pub struct EditorState {
     /// Paste sets the same properties of the selected layers.
     #[serde(skip)]
     pub value_clipboard: Vec<(String, effectcraft_keyframe::Value)>,
+    /// The copied keyframes and values as After Effects keyframe text (one layer's Transform
+    /// properties), for the system clipboard.
+    #[serde(skip)]
+    pub keyframe_text: Option<String>,
     /// Copied effect instances, with comp-time key offsets from the earliest copied key.
     /// Paste adds them to the selected layers at the destination comp's CTI.
     #[serde(skip)]
     pub effect_clipboard: Vec<effectcraft_project::PropGroup>,
+    /// Layer inputs removed from copied effects as their project changed or reloaded.
+    #[serde(skip)]
+    pub effect_clipboard_cleared_layer_references: usize,
     /// Copied shape items (Edit ▸ Copy with groups, paths, paints or path operations selected in
     /// a shape layer's Contents); Paste adds them to the selected shape layers.
     #[serde(skip)]
     pub contents_clipboard: Vec<effectcraft_project::PropGroup>,
+    /// Copied masks (Edit ▸ Copy with masks selected); Paste adds them to the selected layers.
+    #[serde(skip)]
+    pub mask_clipboard: Vec<effectcraft_project::PropGroup>,
     /// Selected mask vertices (viewer Selection tool / pen).
     #[serde(default)]
     pub selected_vertices: Vec<VertexRef>,
@@ -181,6 +196,25 @@ pub struct EditorState {
     /// View ▸ Split with New Locked Viewer: the second viewer's comp and 3D view.
     #[serde(default)]
     pub locked_viewer: Option<commands::viewer_cmds::LockedViewer>,
+}
+
+impl EditorState {
+    pub(crate) fn clear_effect_clipboard_layer_references(&mut self, mut should_clear: impl FnMut(u64) -> bool) {
+        let mut cleared = 0;
+        for group in &mut self.effect_clipboard {
+            group.walk_mut(&mut |prop| {
+                for value in std::iter::once(&mut prop.value).chain(prop.keys.iter_mut().map(|key| &mut key.value)) {
+                    if let effectcraft_keyframe::Value::Layer(input) = value
+                        && input.is_some_and(&mut should_clear)
+                    {
+                        *input = None;
+                        cleared += 1;
+                    }
+                }
+            });
+        }
+        self.effect_clipboard_cleared_layer_references += cleared;
+    }
 }
 
 fn one_view() -> u8 {

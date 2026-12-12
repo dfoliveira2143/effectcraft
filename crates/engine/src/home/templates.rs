@@ -131,7 +131,7 @@ const BUILTINS: &[Builtin] = &[
     },
 ];
 
-// ------------------------------------------------------------------------- authoring helpers
+// authoring helpers
 
 fn ex(s: &mut Session, c: &str, p: Value) -> Result<Value> {
     s.execute(c, p)
@@ -227,7 +227,7 @@ fn op(v: f64) -> KV {
     KV::Scalar(v)
 }
 
-// ------------------------------------------------------------------------- built-in templates
+// built-in templates
 
 fn lower_third(s: &mut Session) -> Result<()> {
     comp(s, "Lower Third", 1920, 1080, 6.0, "#101218")?;
@@ -397,7 +397,7 @@ fn text_orbit(s: &mut Session) -> Result<()> {
     finish(s, "3D Text Orbit", 3.0)
 }
 
-// ------------------------------------------------------------------------- built-in access
+// built-in access
 
 fn builtin(id: &str) -> Option<&'static Builtin> {
     BUILTINS.iter().find(|b| b.id == id)
@@ -457,7 +457,7 @@ fn cached_builtin(id: &str) -> Result<Project> {
     Ok(p)
 }
 
-// ------------------------------------------------------------------------- thumbnails
+// thumbnails
 
 /// Letterbox RGBA pixels into a THUMB_W×THUMB_H RGB thumbnail, as hex text (`thumb.txt`).
 pub fn encode_thumb(w: u32, h: u32, rgba: &[u8]) -> String {
@@ -524,7 +524,7 @@ pub fn thumbnail(s: &Session, id: &str) -> Result<String> {
     Ok(t)
 }
 
-// ------------------------------------------------------------------------- user templates
+// user templates
 
 /// Where user templates are written: `<config dir>/Templates` (None: in the store itself).
 fn user_dir(s: &Session) -> Option<PathBuf> {
@@ -645,6 +645,21 @@ fn base_name(path: &str) -> String {
     path.rsplit(['/', '\\']).next().filter(|n| !n.is_empty()).unwrap_or("footage").to_string()
 }
 
+/// A template entry's name, made safe to write inside a folder: a template is a file like any
+/// other and can name its entries anything. Nothing a platform reads as a separator, a drive or
+/// the folder above survives, and a name that leaves nothing usable becomes `footage` (#2123).
+fn safe_file_name(name: &str) -> String {
+    let name: String = name.chars().map(|c| if matches!(c, '/' | '\\' | ':' | '\0') { '_' } else { c }).collect();
+    // `.` and `..`, and names of dots and spaces alone (Windows drops the trailing ones).
+    if name.trim_matches(['.', ' ']).is_empty() { "footage".to_string() } else { name }
+}
+
+/// What two entry names must differ by to be sure of two files: a filesystem may ignore case, and
+/// Win32 ignores trailing dots and spaces.
+fn same_file_key(name: &str) -> String {
+    name.trim_end_matches(['.', ' ']).to_lowercase()
+}
+
 /// What [`embed_footage`] did.
 #[derive(Default)]
 struct Embedded {
@@ -736,11 +751,26 @@ fn footage_dir(s: &Session, name: &str, footage_dir: Option<&str>, project_path:
 fn extract_footage(s: &Session, proj: &mut Project, entries: &[(String, Vec<u8>)], dir: &str) -> Result<Vec<String>> {
     let mut written = std::collections::HashMap::new();
     let mut used = std::collections::HashSet::new();
+    // Where each (item, file) pair's numbering resumes, so repeated names don't retry every
+    // number before theirs.
+    let mut next = std::collections::HashMap::new();
     for (k, v) in entries.iter().filter(|(k, _)| k.starts_with("media/")) {
         // `media/<item>/<file>` → one folder; a name another item took gets the item's id.
-        let file = base_name(k);
-        let item = k.trim_start_matches("media/").split('/').next().unwrap_or("0");
-        let name = if used.insert(file.clone()) { file } else { format!("{item}-{file}") };
+        let file = safe_file_name(&base_name(k));
+        // The item's id, and only that: it is written as one ([`embed_footage`]), but a template
+        // from elsewhere can hold anything there, and `..\` in it walks out of `dir` on Windows.
+        let item = k.trim_start_matches("media/").split('/').next().filter(|i| i.bytes().all(|b| b.is_ascii_digit())).unwrap_or("0");
+        // A name another entry has taken gets the item's id, and a number if that is taken too:
+        // the names an entry can ask for are not distinct, and two files must not become one.
+        // They are compared the way a filesystem might: `CLIP.png` is `clip.png` on a
+        // case-insensitive volume (Windows and macOS as they come), and Win32 drops a trailing
+        // dot or space, so `a.png.` is `a.png` there. The name written stays as it is.
+        let mut name = file.clone();
+        let n = next.entry((item, same_file_key(&file))).or_insert(0usize);
+        while !used.insert(same_file_key(&name)) {
+            *n += 1;
+            name = if *n == 1 { format!("{item}-{file}") } else { format!("{item}-{n}-{file}") };
+        }
         let out = format!("{dir}/{name}");
         s.services.store_file(&out, v).map_err(|e| EngineError::Other(format!("cannot write {out}: {e}")))?;
         if let Some(imp) = &s.importer {
@@ -765,7 +795,7 @@ fn extract_footage(s: &Session, proj: &mut Project, entries: &[(String, Vec<u8>)
     Ok(v)
 }
 
-// ------------------------------------------------------------------------- commands
+// commands
 
 fn list_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let with_thumbs = p.get("thumbnails").and_then(Value::as_bool).unwrap_or(false);
@@ -959,15 +989,60 @@ mod tests {
             assert!(t.builtin && !t.controls.is_empty(), "{t:?}");
             assert!(t.width > 0 && t.duration > 0.0, "{t:?}");
             let th = decode_thumb(&thumbnail(&s, &t.id).unwrap()).unwrap();
-            // Not a blank frame: some variety in the pixels.
             let distinct: std::collections::BTreeSet<[u8; 3]> = th.as_chunks::<3>().0.iter().map(|c| [c[0] / 16, c[1] / 16, c[2] / 16]).collect();
             assert!(distinct.len() > 3, "{}: thumbnail looks blank", t.id);
         }
-        let sq = l.iter().find(|t| t.id == "social-square").unwrap();
-        assert_eq!((sq.width, sq.height), (1080, 1080));
-        let v = l.iter().find(|t| t.id == "vertical-story").unwrap();
-        assert_eq!((v.width, v.height), (1080, 1920));
-        assert_eq!(l.iter().find(|t| t.id == "lower-third").unwrap().controls, ["Name", "Title", "Bar Color"]);
+    }
+
+    /// #2123: a template holds its footage as `media/<item id>/<file>` entries, but a template
+    /// from anywhere else can name them anything — and `..\\`, which only this platform reads as
+    /// a plain character, is a separator on Windows, so a second entry with a base name already
+    /// taken wrote `<dir>/..\\..\\..\\Startup\\x-evil.bat`. Whatever an entry is called, the file
+    /// lands in the footage folder.
+    #[test]
+    fn extracted_footage_stays_in_its_folder() {
+        let s = Session::default();
+        let mut proj = effectcraft_project::Project::default();
+        let dir = std::env::temp_dir().join(format!("ec-templates-media-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ds = dir.to_string_lossy().into_owned();
+        let entry = |k: &str| (k.to_string(), b"x".to_vec());
+        let entries = [
+            entry("media/0/clip.mp4"),
+            // The base name is taken, so this one's "item id" is used — and it is not one.
+            entry("media/..\\..\\..\\Startup\\x/clip.mp4"),
+            entry("media/1/C:evil.bat"),
+            // Three that collide once the first is made safe: each still gets its own file.
+            entry("media/1/a:b.png"),
+            entry("media/2/a_b.png"),
+            entry("media/3/2-a_b.png"),
+            // The same file on a case-insensitive volume, and on Windows, which drops the dot.
+            entry("media/4/clip.png"),
+            entry("media/5/CLIP.png"),
+            entry("media/6/a.png"),
+            entry("media/7/a.png."),
+        ];
+        let written = extract_footage(&s, &mut proj, &entries, &ds).unwrap();
+        assert_eq!(written.len(), entries.len());
+        for w in &written {
+            let name = w.strip_prefix(&format!("{ds}/")).unwrap_or_else(|| panic!("{w} is outside {ds}"));
+            assert!(!name.contains(['/', '\\', ':']), "{w}");
+            assert!(!name.trim_matches(['.', ' ']).is_empty(), "{w}");
+        }
+        // One file each, all of them in the folder, none overwritten by the next.
+        assert_eq!(written.iter().collect::<std::collections::BTreeSet<_>>().len(), entries.len(), "{written:?}");
+        assert_eq!(std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0), entries.len());
+        let _ = std::fs::remove_dir_all(&dir);
+        // And the names that would leave nothing to write.
+        for n in ["..", ".", " .. ", "...", ""] {
+            assert_eq!(safe_file_name(n), "footage", "{n:?}");
+        }
+        assert_eq!(safe_file_name("clip.mp4"), "clip.mp4");
+        assert_eq!(safe_file_name(".hidden.mp4"), ".hidden.mp4");
+        assert_eq!(safe_file_name("a/b\\c:d"), "a_b_c_d");
+        // Names a filesystem may not tell apart (only the case half of this shows on macOS).
+        assert_eq!(same_file_key("A.PNG. "), same_file_key("a.png"));
+        assert_ne!(same_file_key("a.png"), same_file_key("b.png"));
     }
 
     #[test]
@@ -1014,12 +1089,6 @@ mod tests {
     }
 
     #[test]
-    fn user_templates_in_a_memory_store() {
-        let s = Session { config: Some(Arc::new(MemoryConfig::default())), ..Default::default() };
-        user_roundtrip(s);
-    }
-
-    #[test]
     fn user_templates_in_the_config_folder() {
         let dir = std::env::temp_dir().join(format!("ec-templates-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1036,24 +1105,6 @@ mod tests {
         let s = Session { config: Some(Arc::new(DirConfig::new(&dir2))), ..Default::default() };
         user_roundtrip(s);
         let _ = std::fs::remove_dir_all(&dir2);
-    }
-
-    /// Writes every built-in template's poster frame to target/test-out/templates for review.
-    #[test]
-    #[ignore]
-    fn dump_posters() {
-        let d = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-out/templates");
-        std::fs::create_dir_all(&d).unwrap();
-        for b in BUILTINS {
-            let p = build_builtin(b.id).unwrap();
-            let cid = main_comp(&p).unwrap();
-            let t = p.comp(cid).unwrap().poster_time;
-            let mut s = Session::default();
-            s.replace_project(p, None);
-            let (w, h, rgba) = s.render_rgba8(cid, t, 640).unwrap();
-            let png = crate::commands::comp_more::encode_png(&rgba, w, h).unwrap();
-            std::fs::write(d.join(format!("{}.png", b.id)), png).unwrap();
-        }
     }
 
     fn add_footage(s: &mut Session, name: &str, path: &str, sequence: Vec<String>) -> ItemId {

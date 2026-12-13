@@ -10,10 +10,6 @@ use effectcraft_engine::offload::{Inbox, Offload, Post, WorkerReply, WorkerReque
 use effectcraft_gpu::Gpu;
 use serde_json::json;
 
-/// One device at a time in this test binary: wgpu's OpenGL backend (Mesa llvmpipe on FreeBSD,
-/// Linux without Vulkan) panics or crashes when tests create and drive devices concurrently.
-static GPU_LOCK: Mutex<()> = Mutex::new(());
-
 /// Holds offloaded jobs until the test runs them.
 #[derive(Default)]
 struct Manual(Mutex<Vec<(WorkerRequest, Arc<Inbox>)>>);
@@ -63,11 +59,8 @@ fn page() -> (Session, Arc<Manual>) {
 
 #[test]
 fn render_queue_jobs_render_on_the_worker_gpu() {
-    let _gpu = GPU_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(g) = Gpu::headless_deferred() else {
-        eprintln!("no GPU adapter: skipped");
-        return;
-    };
+    let _gpu = crate::gpu_test::lock();
+    let Some(g) = crate::gpu_test::require_gpu(module_path!(), pollster::block_on(Gpu::request_deferred())) else { return };
     let (mut s, off) = page();
     s.execute("renderQueue.add", json!({"format": "png", "output": "/job/f_[#####].png"})).unwrap();
     s.execute("renderQueue.render", json!({"wait": false})).unwrap();
@@ -102,11 +95,8 @@ fn render_queue_jobs_render_on_the_worker_gpu() {
 
 #[test]
 fn analyses_render_their_input_on_the_worker_gpu() {
-    let _gpu = GPU_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(g) = Gpu::headless_deferred() else {
-        eprintln!("no GPU adapter: skipped");
-        return;
-    };
+    let _gpu = crate::gpu_test::lock();
+    let Some(g) = crate::gpu_test::require_gpu(module_path!(), pollster::block_on(Gpu::request_deferred())) else { return };
     let (mut s, off) = page();
     let l = s.active_comp().unwrap().layers[0].id;
     s.execute("layer.select", json!({"layers": [l.0]})).unwrap();

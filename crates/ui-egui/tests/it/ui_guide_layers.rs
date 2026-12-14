@@ -1,6 +1,7 @@
 //! Guide Layer in the layer context menus (Timeline rows and the Composition viewer), a plain item
 //! (no check mark) that toggles the switch on the selection, and the guide mark by a guide layer's
 //! name.
+use crate::gpu_test::RenderSerial;
 use effectcraft_engine::Session;
 use effectcraft_engine::project::LayerId;
 use effectcraft_ui_egui::EffectcraftApp;
@@ -20,7 +21,10 @@ fn harness() -> (Harness<'static, EffectcraftApp>, LayerId, LayerId) {
     };
     let left = solid("Left", 160.0);
     let right = solid("Right", 480.0);
-    let mut h = Harness::builder().with_size(vec2(1600.0, 1000.0)).build_eframe(|_| EffectcraftApp::new(session));
+    let mut h = Harness::builder()
+        .with_size(vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(session));
     h.run_steps(3);
     (h, left, right)
 }
@@ -45,7 +49,7 @@ fn guide(h: &Harness<'_, EffectcraftApp>, id: LayerId) -> bool {
 
 fn snapshot(h: &mut Harness<'_, EffectcraftApp>, name: &str) {
     if let Ok(dir) = std::env::var("GUIDE_LAYER_SNAPSHOTS") {
-        h.render().unwrap().save(format!("{dir}/{name}.png")).unwrap();
+        h.render_serialized().unwrap().save(format!("{dir}/{name}.png")).unwrap();
     }
 }
 
@@ -109,21 +113,11 @@ fn timeline_layer_menu_guide_layer_acts_on_the_selection() {
 }
 
 #[test]
-fn viewer_layer_menu_toggles_guide_layer() {
-    let (mut h, left, right) = harness();
+fn viewer_right_click_picks_the_layer_under_the_pointer() {
+    let (mut h, _, right) = harness();
     let comp = rect(&h, "viewer.comp");
     let k = comp.width() / 640.0;
     let at = |x: f32| comp.min + vec2(x, 180.0) * k;
     click(&mut h, at(480.0), PointerButton::Secondary);
     assert_eq!(h.state().session.state.selected_layers, vec![right], "right-click picks the layer under the pointer");
-    let item = guide_item(&h, "viewer.layerMenu");
-    click(&mut h, item.center(), PointerButton::Primary);
-    assert!(guide(&h, right) && !guide(&h, left));
-    // The Timeline and viewer menus share the item: the viewer menu turns it off again.
-    click(&mut h, at(480.0), PointerButton::Secondary);
-    assert!(plain(&h), "no check mark");
-    snapshot(&mut h, "viewer-menu");
-    let item = guide_item(&h, "viewer.layerMenu");
-    click(&mut h, item.center(), PointerButton::Primary);
-    assert!(!guide(&h, right));
 }

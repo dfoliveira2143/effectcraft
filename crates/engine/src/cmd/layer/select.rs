@@ -1,4 +1,4 @@
-use super::*;
+use super::{EngineError, LayerId, Result, Session, Value, b_p, comp_id, json, resolve_layer};
 
 pub(super) fn select(s: &mut Session, p: &Value) -> Result<Value> {
     let cid = comp_id(s, p)?;
@@ -25,13 +25,19 @@ pub(super) fn select(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     } else {
-        s.state.selected_layers = ids;
-        s.state.selected_props.clear();
-        s.state.selected_keys.clear();
-        let keep = s.state.selected_layers.clone();
-        s.state.selected_vertices.retain(|v| keep.contains(&v.layer));
+        select_only(&mut s.state, ids);
     }
     Ok(json!(s.state.selected_layers.iter().map(|l| l.0).collect::<Vec<_>>()))
+}
+
+/// Make `ids` the whole layer selection, as a plain click on them does: no property or keyframe
+/// stays selected, and mask vertices stay selected only on layers that are still selected.
+pub(crate) fn select_only(st: &mut crate::EditorState, ids: Vec<LayerId>) {
+    st.selected_layers = ids;
+    st.selected_props.clear();
+    st.selected_keys.clear();
+    let keep = st.selected_layers.clone();
+    st.selected_vertices.retain(|v| keep.contains(&v.layer));
 }
 
 pub(super) fn select_step(s: &mut Session, p: &Value, dir: i64) -> Result<Value> {
@@ -39,7 +45,16 @@ pub(super) fn select_step(s: &mut Session, p: &Value, dir: i64) -> Result<Value>
     if comp.layers.is_empty() {
         return Ok(Value::Null);
     }
-    let cur = s.state.selected_layers.first().and_then(|id| comp.layers.iter().position(|l| l.id == *id));
+    let add = b_p(p, "add").unwrap_or(false);
+    let mut placed = s.state.selected_layers.iter().filter_map(|id| comp.layers.iter().position(|l| l.id == *id).map(|i| (i, *id)));
+    // A plain step goes on from the first selected layer. Extending grows the end it steps from:
+    // the lowest selected layer going down, the topmost going up.
+    let from = match (add, dir > 0) {
+        (false, _) => placed.next(),
+        (true, true) => placed.max_by_key(|(i, _)| *i),
+        (true, false) => placed.min_by_key(|(i, _)| *i),
+    };
+    let cur = from.map(|(i, _)| i);
     let n = comp.layers.len() as i64;
     // The next layer that can be selected (locked and hidden shy layers are stepped over); at
     // the end of the stack the selection stays.
@@ -53,10 +68,14 @@ pub(super) fn select_step(s: &mut Session, p: &Value, dir: i64) -> Result<Value>
         .find(|i| crate::cmd::selectable(comp, &comp.layers[*i as usize]));
     let Some(i) = next.or(cur.map(|i| i as i64)) else { return Ok(Value::Null) };
     let id = comp.layers[i as usize].id;
-    let add = b_p(p, "add").unwrap_or(false);
     if add {
         if !s.state.selected_layers.contains(&id) {
-            s.state.selected_layers.insert(0, id);
+            // Next to the layer it extends from (after it going down, before it going up), so a
+            // range grown from one layer stays in stack order, top first, as a Shift-click range
+            // is; the order Ctrl/Cmd-clicks picked elsewhere in the selection is kept.
+            let k = from.and_then(|(_, f)| s.state.selected_layers.iter().position(|l| *l == f));
+            let at = k.map_or(0, |k| if dir > 0 { k + 1 } else { k });
+            s.state.selected_layers.insert(at, id);
         }
     } else {
         s.state.selected_layers = vec![id];

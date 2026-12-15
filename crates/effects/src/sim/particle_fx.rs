@@ -1,18 +1,61 @@
-use super::engine::{PState, PW_EFFECT_CAMERA, Phys, accelerated, norm3, particle_look, sim_key, simulate, type_sprite};
-use super::sprites::{Acc, Post, Sprite, SpritePlan, raster, splat};
-use super::*;
+use super::common::h;
+use super::engine::{MERCURY, PS2, PState, PW_EFFECT_CAMERA, Particle, Phys, SPS, norm3, particle_look, pw_state, steps_at, type_sprite};
+use super::sprites::{Acc, Post, Sprite, SpritePlan, aa, raster, splat, sprite_bbox};
+use super::{Buf, EffectCtx, Image, IntoParallelRefIterator, ParallelIterator, SimCache, Value, unpremul};
 
-// ------------------------------------------------------------------ CC Particle World
+// CC Particle World
 
 pub(super) static PW_CACHE: SimCache<PState> = SimCache::new(6);
+
+/// Particles per second per unit of CC Particle World's Birth Rate.
+pub(super) const PW_RATE: f64 = 120.0;
+
+pub(super) const PW_ROTATION: &str = "particle/rotation/";
+/// Existing Star and textured sprites spin at two radians per second.
+pub(super) const PW_ROTATION_SPEED: f64 = 360.0 / std::f64::consts::PI;
+const PW_SPEED: &str = "particle/rotation/speed";
+const PW_VARIATION: &str = "particle/rotation/speedVariation";
+
+fn spin_radians(degrees: f64) -> f64 {
+    degrees.clamp(-3600.0, 3600.0).to_radians()
+}
+
+/// Cumulative rotation over the last N simulation steps. Sample the live particles'
+/// shared interval once, so changing a keyframed speed doesn't reset existing angles.
+fn spin_history(ctx: &EffectCtx, particles: &[Particle], end: u64, speed: f64, variation: f64) -> Option<Vec<[f64; 2]>> {
+    let host = ctx.env.host?;
+    let index = ctx.env.effect_index;
+    let speed_static = host.param_is_static(index, PW_SPEED);
+    let variation_static = host.param_is_static(index, PW_VARIATION);
+    if speed_static && variation_static {
+        return None;
+    }
+    let first = u64::from(particles.iter().map(|q| q.birth_step).min()?);
+    let count = end - first;
+    let sample = |id, time| host.param_at(index, id, time).map(|v| v.as_f64()).filter(|v| v.is_finite());
+    let mut total = [0.0; 2];
+    let mut varies = false;
+    let mut angles = Vec::with_capacity(count as usize + 1);
+    angles.push(total);
+    for step in (first..end).rev() {
+        let t = step as f64 / SPS;
+        let rate = if speed_static { speed } else { sample(PW_SPEED, t).map_or(speed, spin_radians) };
+        let spread = if variation_static { variation } else { sample(PW_VARIATION, t).map_or(variation, |v| v.clamp(0.0, 100.0) / 100.0) };
+        varies |= rate != speed || spread != variation;
+        total[0] += rate / SPS;
+        total[1] += rate * spread / SPS;
+        angles.push(total);
+    }
+    // With no varying samples, preserve the original age-based angle and its rounding.
+    varies.then_some(angles)
+}
 
 /// CC Particle World's physics.
 pub(super) fn pw_phys(ctx: &EffectCtx) -> Phys {
     let pr = ctx.params;
     Phys {
-        rate: pr.f("birthRate").max(0.0) * 120.0,
+        rate: pr.f("birthRate").max(0.0) * PW_RATE,
         life: pr.f("longevity").max(0.0) as f32,
-        producer: [pr.f("producer/producerX") as f32, pr.f("producer/producerY") as f32, pr.f("producer/producerZ") as f32],
         radius: [pr.f("producer/radiusX").max(0.0) as f32, pr.f("producer/radiusY").max(0.0) as f32, pr.f("producer/radiusZ").max(0.0) as f32],
         anim: pr.e("physics/animation"),
         speed: pr.f("physics/velocity") as f32 * 0.5,
@@ -32,20 +75,44 @@ pub(super) fn pw_phys(ctx: &EffectCtx) -> Phys {
     }
 }
 
+/// CC Particle World's Particle Type ▸ Textured Square.
+const PW_TEXTURED_SQUARE: u32 = 8;
+/// CC Particle World's Particle ▸ Texture ▸ Texture Layer.
+pub(super) const PW_TEXTURE_LAYER: &str = "particle/texture/textureLayer";
+
+/// Whether CC Particle World draws its Texture Layer on the particles (Textured Square with a
+/// layer chosen). Only the CPU does: `catalog::gpu_supported` keeps this case off the GPU.
+pub(crate) fn particle_world_textured(ctx: &EffectCtx) -> bool {
+    ctx.params.e("particle/particleType") == PW_TEXTURED_SQUARE && ctx.params.get(PW_TEXTURE_LAYER).and_then(Value::as_layer).is_some()
+}
+
 pub(super) fn particle_world(ctx: &EffectCtx, b: Buf) -> Buf {
+    // The texture at the current comp time, shared by every shutter sample. A layer the host
+    // can't give (the effect's own layer with its effects, a reference cycle) leaves the
+    // squares in the particle colour. Authored buffers (text, shapes) span only their content:
+    // covering the whole layer keeps the clamped sampling from stretching their edge pixels.
+    let tex = particle_world_textured(ctx).then(|| ctx.layer_param(PW_TEXTURE_LAYER, true)).flatten().map(|mut t| {
+        t.buf.cover(t.size);
+        t
+    });
+    let (w, h) = (b.img.width, b.img.height);
+    let draw = |plan: &SpritePlan| match &tex {
+        Some(t) => splat_textured(w, h, &plan.sprites, plan.acc, t),
+        None => splat(w, h, &plan.sprites, plan.acc),
+    };
     // #1195: with the comp's motion-blur shutter open, particles draw as motion trails: the
     // sprite fields of samples across the shutter are averaged, as Transform averages its
     // matrix samples. (The GPU compositor runs this case on the CPU: catalog::gpu_supported.)
     if let Some((angle, phase, n)) = ctx.env.shutter.filter(|(a, _, _)| *a > 0.0) {
         let n = (n.clamp(2, 64) as usize).max(2);
         let fd = 1.0 / ctx.fps().max(0.001);
-        let mut acc = Image::new(b.img.width, b.img.height);
+        let mut acc = Image::new(w, h);
         let mut post: Option<Post> = None;
         for k in 0..n {
             let t = ctx.time + (phase + angle * k as f64 / (n - 1) as f64) / 360.0 * fd;
             let sub = EffectCtx { params: ctx.params, time: t, layer_size: ctx.layer_size, seed: ctx.seed, adjustment: ctx.adjustment, env: ctx.env };
             if let Some(plan) = particle_world_plan(&sub, &b) {
-                let fx = splat(b.img.width, b.img.height, &plan.sprites, plan.acc);
+                let fx = draw(&plan);
                 acc.data.iter_mut().zip(&fx.data).for_each(|(a, o)| (0..4).for_each(|c| a[c] += o[c]));
                 post.get_or_insert(plan.post);
             }
@@ -57,9 +124,36 @@ pub(super) fn particle_world(ctx: &EffectCtx, b: Buf) -> Buf {
         };
     }
     match particle_world_plan(ctx, &b) {
-        Some(plan) => plan.finish(b),
+        Some(plan) => {
+            let fx = draw(&plan);
+            plan.finish_with(b, fx)
+        }
         None => b,
     }
+}
+
+/// Draw square sprites into a new transparent image of `w`×`h`, each showing the layer `tex`
+/// stretched over the square (turned with it) at the sprite's opacity.
+fn splat_textured(w: u32, hgt: u32, sprites: &[Sprite], acc: Acc, tex: &crate::LayerPixels) -> Image {
+    let mut img = Image::new(w, hgt);
+    let (tw, th) = (tex.size[0], tex.size[1]);
+    let shade = |s: &Sprite, x: f32, y: f32| {
+        // As [`sprite_shade`]'s Square, sub-pixel sprites included.
+        let (r, fade) = if s.r < 0.5 { (0.5, s.r / 0.5) } else { (s.r, 1.0) };
+        let (sn, cs) = s.rot.sin_cos();
+        let (dx, dy) = (x - s.x, y - s.y);
+        let (ux, uy) = (dx * cs + dy * sn, -dx * sn + dy * cs);
+        let e = r * 0.75;
+        let a = aa(e - ux.abs()) * aa(e - uy.abs()) * s.c[3] * fade;
+        if a <= 1e-6 {
+            return None;
+        }
+        let (u, v) = (((ux / e + 1.0) * 0.5).clamp(0.0, 1.0) as f64, ((uy / e + 1.0) * 0.5).clamp(0.0, 1.0) as f64);
+        let (px, py) = tex.buf.to_px([u * tw, v * th]);
+        Some(tex.buf.img.sample_bilinear_clamped(px, py).map(|c| c * a))
+    };
+    raster(&mut img, sprites, sprite_bbox, shade, acc);
+    img
 }
 
 /// Effect Camera ▸ FOV's default (degrees).
@@ -152,8 +246,7 @@ pub(super) fn particle_world_plan(ctx: &EffectCtx, b: &Buf) -> Option<SpritePlan
     if phys.rate <= 0.0 && ctx.time <= 0.0 {
         return None;
     }
-    let key = sim_key(ctx, 1);
-    let st = accelerated(ctx, key, &phys).unwrap_or_else(|| simulate(&PW_CACHE, key, ctx.time, &phys));
+    let st = pw_state(ctx, &phys);
     let kind = pr.e("particle/particleType");
     let birth = pr.color("particle/birthColor");
     let death = pr.color("particle/deathColor");
@@ -162,6 +255,13 @@ pub(super) fn particle_world_plan(ctx: &EffectCtx, b: &Buf) -> Option<SpritePlan
     let max_op = pr.f("particle/maxOpacity") as f32 / 100.0;
     let s = b.scale as f32;
     let cam = PwCamera::new(ctx, b);
+    let setting = |id, default| pr.get(id).map(Value::as_f64).filter(|v| v.is_finite()).unwrap_or(default);
+    let initial = setting("particle/rotation/initial", 0.0).rem_euclid(360.0).to_radians() as f32;
+    let spin = spin_radians(setting(PW_SPEED, PW_ROTATION_SPEED));
+    let spread = (setting("particle/rotation/initialVariation", 360.0).clamp(0.0, 360.0) / 360.0) as f32;
+    let speed_variation = setting(PW_VARIATION, 0.0).clamp(0.0, 100.0) / 100.0;
+    let end = steps_at(ctx.time);
+    let spin_history = spin_history(ctx, &st.parts, end, spin, speed_variation);
     let mut list: Vec<(f32, Sprite)> = st
         .parts
         .par_iter()
@@ -169,7 +269,22 @@ pub(super) fn particle_world_plan(ctx: &EffectCtx, b: &Buf) -> Option<SpritePlan
             let PwSeen { depth, x, y, k, v } = cam.see(q.p, q.v, lw, lh, b)?;
             let (c, size) = particle_look(q, birth, death, bs, ds, svar, max_op);
             let r = size * 0.5 * lw * k * s * 0.25;
-            let sp = type_sprite(kind, x, y, r, c, v[0] * lw * k * s, v[1] * lw * k * s, (q.id % 628) as f32 * 0.01 + q.age * 2.0);
+            // Keep the original phase distribution at the default 360° spread.
+            let phase = (q.id % 628) as f32 * 0.01 * spread;
+            let [angle, random_angle] = if let Some(history) = &spin_history {
+                // Exactly the whole simulation steps after birth, plus the same deterministic
+                // fraction of the birth step that was used to start the particle's motion.
+                let whole = (end - u64::from(q.birth_step) - 1) as usize;
+                let frac = f64::from(h(q.id, 12, phys.seed));
+                let a = history[whole];
+                let b = history[whole + 1];
+                std::array::from_fn(|i| (a[i] + (b[i] - a[i]) * frac) as f32)
+            } else {
+                let angle = q.age * spin as f32;
+                [angle, angle * speed_variation as f32]
+            };
+            let jitter = if random_angle == 0.0 { 0.0 } else { random_angle * (2.0 * crate::util::hash1(q.id, 0, phys.seed) - 1.0) };
+            let sp = type_sprite(kind, x, y, r, c, [v[0] * lw * k * s, v[1] * lw * k * s], initial + phase + angle + jitter);
             Some((depth, sp))
         })
         .collect();
@@ -186,21 +301,22 @@ fn particle_sprites(sprites: Vec<Sprite>, mode: u32) -> SpritePlan {
     SpritePlan { sprites, tints: vec![], acc: if mode == 2 { Acc::Add } else { Acc::Over }, post: Post::Replace }
 }
 
-// ------------------------------------------------------------------ CC Particle Systems II
+// CC Particle Systems II
 
 pub(super) static PS2_CACHE: SimCache<PState> = SimCache::new(6);
+
+/// Particles per second per unit of CC Particle Systems II's Birth Rate.
+pub(super) const PS2_RATE: f64 = 60.0;
 
 /// CC Particle Systems II's physics.
 pub(super) fn ps2_phys(ctx: &EffectCtx) -> Phys {
     let pr = ctx.params;
     let lh = ctx.layer_size[1] as f32;
     let unit = lh.max(1.0);
-    let pos = pr.v2("producer/position");
     let dir = (pr.f("physics/direction") as f32).to_radians();
     Phys {
-        rate: pr.f("birthRate").max(0.0) * 60.0,
+        rate: pr.f("birthRate").max(0.0) * PS2_RATE,
         life: pr.f("longevity").max(0.0) as f32,
-        producer: [pos[0] as f32 / unit, pos[1] as f32 / unit, 0.0],
         radius: [pr.f("producer/radiusX").max(0.0) as f32 / unit, pr.f("producer/radiusY").max(0.0) as f32 / unit, 0.0],
         anim: [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 9][pr.e("physics/animation").min(9) as usize],
         speed: pr.f("physics/velocity") as f32 * 0.25,
@@ -225,9 +341,7 @@ pub(super) fn particle_systems2_plan(ctx: &EffectCtx, b: &Buf) -> SpritePlan {
     let pr = ctx.params;
     let lh = ctx.layer_size[1] as f32;
     let unit = lh.max(1.0);
-    let phys = ps2_phys(ctx);
-    let key = sim_key(ctx, 2);
-    let st = accelerated(ctx, key, &phys).unwrap_or_else(|| simulate(&PS2_CACHE, key, ctx.time, &phys));
+    let st = PS2.state(ctx, &ps2_phys(ctx));
     let kind = pr.e("particle/particleType");
     let birth = pr.color("particle/birthColor");
     let death = pr.color("particle/deathColor");
@@ -242,15 +356,18 @@ pub(super) fn particle_systems2_plan(ctx: &EffectCtx, b: &Buf) -> SpritePlan {
             let (bx, by) = b.to_px([(q.p[0] * unit) as f64, (q.p[1] * unit) as f64]);
             let (c, size) = particle_look(q, birth, death, bs, ds, svar, max_op);
             let r = size * unit * 0.02 * s;
-            type_sprite(kind, bx as f32, by as f32, r, c, q.v[0] * unit * s, q.v[1] * unit * s, (q.id % 628) as f32 * 0.01 + q.age * 2.0)
+            type_sprite(kind, bx as f32, by as f32, r, c, [q.v[0] * unit * s, q.v[1] * unit * s], (q.id % 628) as f32 * 0.01 + q.age * 2.0)
         })
         .collect();
     particle_sprites(sprites, pr.e("particle/transferMode"))
 }
 
-// ------------------------------------------------------------------ CC Mr. Mercury
+// CC Mr. Mercury
 
-static MERCURY_CACHE: SimCache<PState> = SimCache::new(6);
+pub(super) static MERCURY_CACHE: SimCache<PState> = SimCache::new(6);
+
+/// Blobs per second per unit of CC Mr. Mercury's Birth Rate.
+pub(super) const MERCURY_RATE: f64 = 10.0;
 
 /// A CC Mr. Mercury blob (buffer px).
 #[derive(Clone, Copy, Debug)]
@@ -260,17 +377,14 @@ pub struct Blob {
     pub r: f32,
 }
 
-/// CC Mr. Mercury's blobs this frame, from its particle simulation (for buffer geometry `b`).
-pub fn mercury_blobs(ctx: &EffectCtx, b: &Buf) -> Vec<Blob> {
+/// CC Mr. Mercury's physics.
+pub(super) fn mercury_phys(ctx: &EffectCtx) -> Phys {
     let pr = ctx.params;
-    let lh = ctx.layer_size[1] as f32;
-    let unit = lh.max(1.0);
-    let pos = pr.v2("producer");
+    let unit = (ctx.layer_size[1] as f32).max(1.0);
     let dir = (pr.f("direction") as f32).to_radians();
-    let phys = Phys {
-        rate: pr.f("birthRate").max(0.0) * 10.0,
+    Phys {
+        rate: pr.f("birthRate").max(0.0) * MERCURY_RATE,
         life: pr.f("longevity").max(0.0) as f32,
-        producer: [pos[0] as f32 / unit, pos[1] as f32 / unit, 0.0],
         radius: [pr.f("radiusX").max(0.0) as f32 / unit, pr.f("radiusY").max(0.0) as f32 / unit, 0.0],
         anim: [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 9][pr.e("animation").min(9) as usize],
         speed: pr.f("velocity") as f32 * 0.3,
@@ -282,8 +396,15 @@ pub fn mercury_blobs(ctx: &EffectCtx, b: &Buf) -> Vec<Blob> {
         seed: ctx.seed.wrapping_mul(0xc2b2ae35),
         max: 4_000,
         flat: true,
-    };
-    let st = simulate(&MERCURY_CACHE, params_key(ctx, &Buf { img: Image::new(0, 0), offset: [0.0; 2], scale: 1.0 }, 3), ctx.time, &phys);
+    }
+}
+
+/// CC Mr. Mercury's blobs this frame, from its particle simulation (for buffer geometry `b`).
+pub fn mercury_blobs(ctx: &EffectCtx, b: &Buf) -> Vec<Blob> {
+    let pr = ctx.params;
+    let unit = (ctx.layer_size[1] as f32).max(1.0);
+    let phys = mercury_phys(ctx);
+    let st = MERCURY.state(ctx, &phys);
     let (bs, ds) = (pr.f("blobBirthSize") as f32, pr.f("blobDeathSize") as f32);
     let s = b.scale as f32;
     st.parts

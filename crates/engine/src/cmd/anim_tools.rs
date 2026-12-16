@@ -13,6 +13,7 @@
 
 use effectcraft_keyframe::{Interp, Keyframe, Value as KValue, evaluate};
 use effectcraft_project::{LayerId, Uid};
+use effectcraft_text::selectors::splitmix;
 use effectcraft_time::{FrameRate, Tick};
 use serde_json::{Value, json};
 
@@ -20,13 +21,6 @@ use super::{CommandSpec, bad, f_p, has_comp, has_keys, layer_mut, layer_p, str_p
 use crate::{EngineError, KeyRef, Result, Session, cmd};
 
 // ---------------------------------------------------------------- noise
-
-fn splitmix(mut x: u64) -> u64 {
-    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^ (x >> 31)
-}
 
 /// Deterministic uniform noise in [-1, 1] for (seed, stream, index).
 fn rnd(seed: u64, stream: u64, i: i64) -> f64 {
@@ -213,7 +207,8 @@ fn sample_curve(
 
 fn grouped_selection(s: &Session) -> std::collections::BTreeMap<(LayerId, Uid), Vec<Tick>> {
     let mut g: std::collections::BTreeMap<(LayerId, Uid), Vec<Tick>> = Default::default();
-    for k in &s.state.selected_keys {
+    let Some(comp) = s.active_comp() else { return g };
+    for k in super::prop::editable_keys(comp, &s.state.selected_keys) {
         g.entry((k.layer, k.prop)).or_default().push(k.time);
     }
     for v in g.values_mut() {
@@ -273,7 +268,7 @@ fn run_on_selection(
     s.edit(label, None, |proj, st| {
         let comp = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
         let fr = comp.frame_rate;
-        let mut sel = vec![];
+        let mut sel = super::anim::locked_selection(comp, &st.selected_keys);
         for ((lid, uid), times) in groups {
             let Some(l) = comp.layer_mut(lid) else { continue };
             let lc = l.clone();

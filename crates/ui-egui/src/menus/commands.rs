@@ -1,4 +1,4 @@
-use super::*;
+use super::UiCommand;
 
 macro_rules! uic {
     ($id:literal, $label:literal, [$($m:literal),*], $sc:expr) => {
@@ -78,6 +78,10 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     uic!("timeline.revealAdd.levels", "Add Audio Levels to Revealed Properties", [], Some("Shift+L")),
     uic!("timeline.revealAdd.animated", "Add Animated Properties to Revealed Properties", [], Some("Shift+U")),
     uic!("timeline.column", "Show/Hide Timeline Column", [], None),
+    uic!("timeline.columnWidth", "Resize Timeline Column", [], None),
+    uic!("timeline.moveColumn", "Move Timeline Column", [], None),
+    uic!("project.columnWidth", "Resize Project Column", [], None),
+    uic!("project.moveColumn", "Move Project Column", [], None),
     uic!("timeline.sourceName", "Source Name / Layer Name", [], None),
     uic!("timeline.search", "Search Timeline", [], None),
     uic!("flowchart.options", "Flowchart Options", [], None),
@@ -92,6 +96,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     uic!("tool.selection", "Selection Tool", [], Some("V")),
     uic!("tool.hand", "Hand Tool", [], Some("H")),
     uic!("tool.zoom", "Zoom Tool", [], Some("Z")),
+    // 1, 2 and 3 select the Orbit, Pan and Dolly slots' variant as the slot last showed it.
     uic!("tool.orbit", "Orbit Tool", [], Some("1")),
     uic!("tool.panCamera", "Pan Camera Tool", [], Some("2")),
     uic!("tool.dolly", "Dolly Tool", [], Some("3")),

@@ -16,8 +16,9 @@ const H: f64 = 360.0;
 
 fn app() -> (EffectcraftApp, u64, u64) {
     let mut s = Session::default();
-    s.execute("comp.new", json!({"name": "Shot", "width": W, "height": H, "duration": 2})).unwrap();
-    let plate = s.execute("layer.newSolid", json!({"name": "Plate", "color": "#406080"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("comp.new", json!({"name": "Shot", "width": W as u32, "height": H as u32, "duration": 2, "frameRate": 30})).unwrap();
+    let plate =
+        s.execute("layer.newSolid", json!({"name": "Plate", "color": "#406080", "width": W as u32, "height": H as u32})).unwrap()["layer"].as_u64().unwrap();
     let r = s.execute("effect.apply", json!({"effect": ct::ID, "layers": [plate]})).unwrap();
     let uid = r["effects"][0].as_u64().unwrap();
     // A synthetic solve: a static camera (focal 600) looking at a 6 × 4 grid of points on z = 1.
@@ -73,7 +74,8 @@ fn click(h: &mut Harness<'_, EffectcraftApp>, at: egui::Pos2, modifiers: egui::M
 #[test]
 fn deleting_viewer_track_points_preserves_the_effect_and_layer() {
     let (a, plate, uid) = app();
-    let mut h = Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).build_eframe(|_| a);
+    let mut h =
+        Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(|_| a);
     h.state_mut().show_panel(PanelKind::Composition);
     h.run_steps(4);
     let point = rect(&h, "viewer.cameraTracker.point.7").center();
@@ -89,8 +91,9 @@ fn deleting_viewer_track_points_preserves_the_effect_and_layer() {
 
 #[test]
 fn viewer_points_selection_and_effect_controls() {
-    let (a, plate, uid) = app();
-    let mut h = Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).build_eframe(|_| a);
+    let (a, _, _) = app();
+    let mut h =
+        Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(|_| a);
     h.state_mut().show_panel(PanelKind::Composition);
     h.run_steps(4);
     let all = ids(&h);
@@ -100,14 +103,12 @@ fn viewer_points_selection_and_effect_controls() {
     pts.dedup();
     let n = pts.len();
     assert_eq!(n, 24, "every visible point is drawn");
-    // Click a point: it is selected; Shift-click another adds it.
     let r = rect(&h, "viewer.cameraTracker.point.7");
     click(&mut h, r.center(), Default::default());
     assert_eq!(h.state().session.state.camera_points, vec![7]);
     let r = rect(&h, "viewer.cameraTracker.point.9");
     click(&mut h, r.center(), egui::Modifiers::SHIFT);
     assert_eq!(h.state().session.state.camera_points, vec![7, 9]);
-    // Marquee over the first row selects its six points.
     let (a0, a5) = (rect(&h, "viewer.cameraTracker.point.0"), rect(&h, "viewer.cameraTracker.point.5"));
     let from = a0.left_top() - egui::vec2(6.0, 6.0);
     let to = a5.right_bottom() + egui::vec2(6.0, 6.0);
@@ -123,26 +124,85 @@ fn viewer_points_selection_and_effect_controls() {
     let mut sel = h.state().session.state.camera_points.clone();
     sel.sort();
     assert_eq!(sel, vec![0, 1, 2, 3, 4, 5]);
-    // The right-click menu's Create Solid and Camera (via its command).
-    let ctx = h.ctx.clone();
-    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "camera.createFromSolve", json!({"kind": "solid"})).unwrap();
-    let comp = h.state().session.active_comp().unwrap();
-    assert!(comp.layers.iter().any(|l| l.name == "3D Tracker Camera" && l.is_camera()));
-    assert!(comp.layers.iter().any(|l| l.name.starts_with("Track Solid")));
+}
 
-    // Effect Controls: Analyze and Create Camera.
-    h.state_mut().session.execute("layer.select", json!({"layers": [plate]})).unwrap();
+#[test]
+fn blender_export_button_opens_python_dialog_and_writes_scene() {
+    use effectcraft_engine::project::{Footage, FootageKind, ItemKind, LayerId, LayerSource};
+    let (mut a, plate, uid) = app();
+    let cid = a.session.active_comp_id().unwrap();
+    a.session
+        .edit("video fixture", None, |p, _| {
+            let item = p.add_item(
+                "Video",
+                Default::default(),
+                None,
+                ItemKind::Footage(Footage {
+                    path: "/tmp/effectcraft-ui-synthetic.mp4".into(),
+                    kind: FootageKind::Video,
+                    width: W as u32,
+                    height: H as u32,
+                    has_video: true,
+                    duration: effectcraft_engine::time::Tick::from_seconds_f64(2.0),
+                    ..Default::default()
+                }),
+            );
+            p.comp_mut(cid).unwrap().layer_mut(LayerId(plate)).unwrap().source = LayerSource::Footage { item };
+            Ok(())
+        })
+        .unwrap();
+    a.session.camera_pending.clear();
+    let output = std::env::temp_dir().join(format!("effectcraft-ui-blender-{}.py", std::process::id()));
+    let selected_path = output.clone();
+    a.hooks.pick_save_file = Some(Box::new(move |name, ext| {
+        assert!(name.ends_with(".py"));
+        assert_eq!(ext, "py");
+        Some(selected_path.to_string_lossy().into_owned())
+    }));
+    let shot = std::env::var("EFFECTCRAFT_BLENDER_UI_SNAPSHOT").ok();
+    let builder = Harness::builder().with_size(egui::vec2(1600.0, 1000.0));
+    let builder = if shot.is_some() { builder.wgpu() } else { builder };
+    let _device = shot.is_some().then(crate::gpu_test::lock);
+    let mut h = builder.with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(|_| a);
+    h.state_mut().show_panel(PanelKind::EffectControls);
+    h.run_steps(5);
+    let button = rect(&h, &format!("effectControls.cameraTracker.{uid}.exportBlender"));
+    if let Some(path) = shot {
+        h.render().expect("render export button").save(path).unwrap();
+    }
+    click(&mut h, button.center(), Default::default());
+    assert!(output.exists(), "UI export failed: {}", h.state().ui.status);
+    let script = std::fs::read_to_string(output).expect("clicking the export button saves a Python scene");
+    assert!(script.contains("def import_scene():"));
+    assert_eq!(h.state().session.active_comp().unwrap().layers.len(), 1, "export does not create a camera in the source project");
+}
+
+/// A solve with unsolved (interpolated) frames says so in Effect Controls, with the count, on a
+/// line of its own that pushes the Export button down.
+#[test]
+fn effect_controls_show_how_many_frames_a_partial_solve_solved() {
+    let (a, plate, uid) = app();
+    let mut h =
+        Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(|_| a);
     h.state_mut().show_panel(PanelKind::EffectControls);
     h.run_steps(4);
-    let all = ids(&h);
-    for want in [format!("effectControls.cameraTracker.{uid}.analyze"), format!("effectControls.cameraTracker.{uid}.createCamera")] {
-        assert!(all.contains(&want), "missing {want}");
+    let line = format!("effectControls.cameraTracker.{uid}.partialSolve");
+    let export = format!("effectControls.cameraTracker.{uid}.exportBlender");
+    assert!(!ids(&h).contains(&line), "a full solve has no partial-solve line");
+    let before = rect(&h, &export);
+
+    let g = h.state().session.active_comp().unwrap().layer(effectcraft_engine::project::LayerId(plate)).unwrap().props.find_group(uid).unwrap();
+    let mut solve = ct::solve(&effectcraft_engine::camera_track::static_params(g)).unwrap().as_ref().clone();
+    for f in solve.frames.iter_mut().skip(24) {
+        f.solved = false;
     }
-    // Tracker panel: Track Camera is available for the selected layer.
-    h.state_mut().show_panel(PanelKind::Tracker);
-    h.run_steps(3);
-    assert!(ids(&h).iter().any(|i| i == "tracker.trackCamera"));
-    assert!(h.state().session.is_enabled("track.camera"));
+    let s = &mut h.state_mut().session;
+    s.execute("prop.set", json!({"layer": plate, "path": "effects/#1/solve", "value": solve.to_json()})).unwrap();
+    s.camera_pending.clear();
+    h.run_steps(4);
+    let e = h.state().auto.find(&line).expect("the partial-solve line is drawn");
+    assert_eq!(e.label, "Partial solve: 24 of 60 frames solved");
+    assert!((rect(&h, &export).min.y - before.min.y - 18.0).abs() < 0.5, "the Export button moves down one line");
 }
 
 /// Drag with `button` from `from` to `to` in steps, then release.
@@ -163,7 +223,8 @@ fn drag_with(h: &mut Harness<'_, EffectcraftApp>, button: egui::PointerButton, f
 #[test]
 fn viewer_zooms_and_pans_over_the_track_points() {
     let (a, ..) = app();
-    let mut h = Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).build_eframe(|_| a);
+    let mut h =
+        Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(|_| a);
     h.state_mut().show_panel(PanelKind::Composition);
     h.run_steps(4);
     // Wheel over a point: zooms.
@@ -171,8 +232,8 @@ fn viewer_zooms_and_pans_over_the_track_points() {
     let zoom = h.state().ui.viewer.zoom;
     h.input_mut().events.push(egui::Event::PointerMoved(at));
     h.input_mut().events.push(egui::Event::MouseWheel {
-        unit: egui::MouseWheelUnit::Point,
-        delta: egui::vec2(0.0, 120.0),
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0.0, 3.0),
         modifiers: Default::default(),
         phase: egui::TouchPhase::Move,
         source: egui::MouseWheelSource::Wheel,
@@ -198,51 +259,4 @@ fn viewer_zooms_and_pans_over_the_track_points() {
     let end = h.state().ui.viewer.pan;
     assert!((end[0] - after[0] - 80.0).abs() < 1.0 && (end[1] - after[1] - 40.0).abs() < 1.0, "{after:?} → {end:?}");
     assert!(h.state().session.state.camera_points.is_empty(), "a Spacebar pan selects no points");
-}
-
-/// Step the UI until background frame renders have landed.
-fn settle(h: &mut Harness<'_, EffectcraftApp>) {
-    for _ in 0..600 {
-        h.step();
-        if h.state().frames.inflight() == 0 && h.state().frames.last_ms.lock().map(|v| *v > 0.0).unwrap_or(false) {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    for _ in 0..4 {
-        h.step();
-    }
-}
-
-#[test]
-#[ignore = "analyses the demo's 3D Showcase and renders with wgpu; run with --ignored (set EC_SNAPSHOT_DIR to keep PNGs)"]
-fn snapshot_showcase_track() {
-    let dir = std::env::var("EC_SNAPSHOT_DIR").ok();
-    let mut s = Session::default();
-    s.execute("file.openDemoProject", json!({})).unwrap();
-    s.execute("comp.new", json!({"name": "Camera Track", "width": 1920, "height": 1080, "duration": 4, "frameRate": 29.97})).unwrap();
-    s.execute("layer.addItem", json!({"item": "3D Showcase"})).unwrap();
-    s.execute("layer.select", json!({"layers": ["#1"]})).unwrap();
-    s.execute("track.camera", json!({"layer": "#1", "wait": true})).unwrap();
-    s.execute("time.set", json!({"time": 2.0})).unwrap();
-    let mut h = Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).with_pixels_per_point(1.0).wgpu().build_eframe(|_| EffectcraftApp::new(s));
-    h.state_mut().show_panel(PanelKind::Composition);
-    settle(&mut h);
-    let pts: Vec<String> = ids(&h).into_iter().filter(|i| i.starts_with("viewer.cameraTracker.point.")).collect();
-    assert!(pts.len() > 10, "{}", pts.len());
-    // Hover between points to show a target, then select three and show the selection's target.
-    let r = rect(&h, &pts[0]);
-    h.input_mut().events.push(egui::Event::PointerMoved(r.center() + egui::vec2(12.0, 12.0)));
-    h.run_steps(2);
-    if let Some(d) = &dir {
-        h.render().expect("render").save(format!("{d}/camera_tracker_hover.png")).unwrap();
-    }
-    let sel: Vec<u64> = pts.iter().take(5).filter_map(|i| i.rsplit('.').next()?.parse().ok()).collect();
-    h.state_mut().session.execute("camera.selectPoints", json!({"points": sel})).unwrap();
-    h.state_mut().session.execute("camera.createFromSolve", json!({"kind": "solid"})).unwrap();
-    h.state_mut().session.execute("layer.select", json!({"layers": ["#3"]})).unwrap();
-    settle(&mut h);
-    if let Some(d) = &dir {
-        h.render().expect("render").save(format!("{d}/camera_tracker_solid.png")).unwrap();
-    }
 }

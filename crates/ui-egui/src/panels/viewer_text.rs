@@ -24,6 +24,7 @@ use effectcraft_engine::text::{TextLayout, layout_doc};
 use egui::{Color32, Pos2, Rect, Stroke, StrokeKind, vec2};
 use serde_json::{Value, json};
 
+use super::panel_kit::exec;
 use super::viewer::ViewerMap;
 use crate::EffectcraftApp;
 use crate::dock::PanelKind;
@@ -46,7 +47,7 @@ fn drag_id() -> egui::Id {
 }
 /// The `egui::Id` of the invisible focusable widget that owns keyboard and IME focus while on-canvas text editing is
 /// active.
-fn focus_id() -> egui::Id {
+pub(super) fn focus_id() -> egui::Id {
     egui::Id::unique("viewer-text-focus")
 }
 
@@ -770,13 +771,158 @@ fn text_layer_at(app: &EffectcraftApp, ectx: &EvalCtx, map: &ViewerMap, s: Pos2,
     topmost
 }
 
-fn exec(app: &mut EffectcraftApp, id: &str, p: Value) -> Option<Value> {
-    match app.session.execute(id, p) {
-        Ok(v) => Some(v),
-        Err(e) => {
-            app.ui.status = e.to_string();
-            None
+/// The paragraph box that keeps point text `doc` where it is: `[x, y, w, h]` in layer space, the
+/// laid-out lines' box. A box puts the first baseline lower than point text does, so the box is
+/// moved by what the lines shift when it is applied.
+fn paragraph_box_around(doc: &TextDoc) -> [f64; 4] {
+    let region = |d: &TextDoc| {
+        let lay = layout_doc(d);
+        let b = lay.layout.bounds;
+        let corners = [(b[0], b[1]), (b[2], b[1]), (b[2], b[3]), (b[0], b[3])].map(|(x, y)| lay.to_layer * Point::new(x as f64, y as f64));
+        let xs = corners.iter().map(|p| p.x);
+        let ys = corners.iter().map(|p| p.y);
+        [
+            xs.clone().fold(f64::INFINITY, f64::min),
+            ys.clone().fold(f64::INFINITY, f64::min),
+            xs.fold(f64::NEG_INFINITY, f64::max),
+            ys.fold(f64::NEG_INFINITY, f64::max),
+        ]
+    };
+    let r = region(doc);
+    // Rounded up, so the lines still fit and do not wrap.
+    let (w, h) = ((r[2] - r[0]).ceil().max(1.0), (r[3] - r[1]).ceil().max(1.0));
+    let mut trial = doc.clone();
+    trial.box_pos = [r[0], r[1]];
+    trial.box_size = Some([w, h]);
+    let moved = region(&trial);
+    [2.0 * r[0] - moved[0], 2.0 * r[1] - moved[1], w, h]
+}
+
+/// The `prop.set` steps that keep paragraph text `doc` of layer `id` where it is when its box
+/// goes: point text lays out from the layer origin, so the first line moves by the difference and
+/// the anchor moves with it. A keyed Anchor Point moves every key by that same difference, so the
+/// animation stays as it was (each key is addressed at its own exact time, not through the
+/// selection or the frame grid, so no key is moved twice or left behind); an unkeyed one is set
+/// once. Empty when the text has no line or the anchor is not known.
+fn point_text_anchor_steps(app: &EffectcraftApp, id: u64, doc: &TextDoc) -> Vec<Value> {
+    let first_line = |d: &TextDoc| layout_doc(d).line_boxes.first().map(|b| [b[0], b[1]]);
+    let mut point = doc.clone();
+    point.box_size = None;
+    let (Some(before), Some(after)) = (first_line(doc), first_line(&point)) else { return Vec::new() };
+    let delta = [after[0] - before[0], after[1] - before[1]];
+    let Some(comp) = app.session.active_comp() else { return Vec::new() };
+    let Some(layer) = comp.layer(LayerId(id)) else { return Vec::new() };
+    let Some(anchor) = layer.props.prop("transform/anchor") else { return Vec::new() };
+    let moved = |v: [f64; 3]| [v[0] + delta[0], v[1] + delta[1], v[2]];
+    if anchor.keys.is_empty() {
+        let value = moved(anchor.value_at(layer.layer_time(app.session.time())).as_vec3());
+        return vec![json!({"command": "prop.set", "params": {"layer": id, "path": "transform/anchor", "value": value}})];
+    }
+    // `keys.set` takes the key's own layer time unsnapped and edits only that key.
+    anchor
+        .keys
+        .iter()
+        .map(|k| json!({"command": "keys.set", "params": {"layer": id, "path": "transform/anchor", "time": k.time.seconds(), "value": moved(k.value.as_vec3())}}))
+        .collect()
+}
+
+/// The Type tool's right-click menu on text layers `layers`, as After Effects shows it with the
+/// Type tool active instead of the generic layer menu. Chosen commands go to `actions`.
+pub(super) fn context_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, layers: &[u64], actions: &mut Vec<(String, Value)>) {
+    let docs: Vec<(u64, TextDoc)> = layers.iter().filter_map(|id| layer_doc(&app.session, LayerId(*id)).map(|d| (*id, d))).collect();
+    let Some((primary, first)) = docs.first().map(|(id, d)| (*id, d.clone())) else { return };
+    let ids: Vec<u64> = docs.iter().map(|(id, _)| *id).collect();
+    let item = |app: &mut EffectcraftApp, ui: &mut egui::Ui, key: &str, label: &str, command: &str, params: Value| -> Option<(String, Value)> {
+        let r = ui.button(crate::i18n::context_item(command, &params, label));
+        app.auto.add(&format!("viewer.typeMenu.{key}"), r.rect, label);
+        if r.clicked() {
+            ui.close();
+            return Some((command.to_owned(), params));
         }
+        None
+    };
+    // The entries of the menu bar's tree (Edit, Animation) come with its labels and enabled state.
+    let mut chosen = None;
+    actions.extend(item(app, ui, "edit", "Edit Text...", "text.edit", json!({"layer": primary})));
+    crate::menus::entry_for(app, ui, "edit.pasteTextFormattingOnly", &mut chosen);
+    ui.separator();
+    actions.extend(item(app, ui, "shapes", "Create Shapes from Text", "layer.create", json!({"op": "shapesFromText", "layers": ids})));
+    actions.extend(item(app, ui, "masks", "Create Masks from Text", "layer.create", json!({"op": "masksFromText", "layers": ids})));
+    ui.separator();
+    crate::menus::submenu_at(app, ui, &["Animation", "Animate Text"], &mut chosen);
+    crate::menus::submenu_at(app, ui, &["Animation", "Add Text Selector"], &mut chosen);
+    crate::menus::entry_for(app, ui, "text.removeAllAnimators", &mut chosen);
+    if chosen.is_some() {
+        // The commands act on the selection: the menu's text layers, not a shape or a locked layer next to them.
+        actions.push(("layer.select".into(), json!({"layers": ids})));
+        actions.extend(chosen);
+    }
+    ui.separator();
+    // The label names the type every selected text layer becomes; those that already are it stay.
+    // Point text has no lines to box while it is empty. The entry is enabled when any layer converts.
+    let to_paragraph = first.box_size.is_none();
+    let label = if to_paragraph { "Convert to Paragraph Text" } else { "Convert to Point Text" };
+    // Taking the box away moves the Anchor Point by what one Source Text value needs, and the
+    // conversion edits only the value at the current time: with Source Text keyed, its other
+    // keys would shift, so such a layer stays as it is.
+    let keyed_text: Vec<u64> = docs
+        .iter()
+        .filter(|(id, _)| {
+            app.session.active_comp().and_then(|c| c.layer(LayerId(*id))).and_then(|l| l.props.prop("text/sourceText")).is_some_and(|p| !p.keys.is_empty())
+        })
+        .map(|(id, _)| *id)
+        .collect();
+    let converts =
+        |id: u64, d: &TextDoc| d.box_size.is_none() == to_paragraph && !(to_paragraph && d.text.is_empty()) && (to_paragraph || !keyed_text.contains(&id));
+    let r = ui.add_enabled(docs.iter().any(|(id, d)| converts(*id, d)), egui::Button::new(crate::i18n::tr(label)));
+    let r = if !to_paragraph && docs.iter().any(|(id, d)| d.box_size.is_some() && keyed_text.contains(id)) {
+        r.on_disabled_hover_text(crate::i18n::tr("Source Text is animated: converting would move the text at its other keys."))
+    } else {
+        r
+    };
+    app.auto.add("viewer.typeMenu.convert", r.rect, label);
+    if r.clicked() {
+        // One undo step for all the layers.
+        let mut steps = Vec::new();
+        for (id, doc) in docs.iter().filter(|(id, d)| converts(*id, d)) {
+            if to_paragraph {
+                steps.push(json!({"command": "layer.setText", "params": {"layer": id, "box": paragraph_box_around(doc)}}));
+            } else {
+                steps.push(json!({"command": "layer.setText", "params": {"layer": id, "box": Value::Null}}));
+                steps.extend(point_text_anchor_steps(app, *id, doc));
+            }
+        }
+        if !steps.is_empty() {
+            actions.push(("engine.batch".into(), json!({"label": label, "steps": steps})));
+        }
+        // A partial result is said so: layers whose Source Text is keyed stay paragraph text.
+        if !to_paragraph && docs.iter().any(|(id, d)| d.box_size.is_some() && keyed_text.contains(id)) {
+            app.ui.status = crate::i18n::tr("Some layers stay paragraph text: their Source Text is animated.").to_string();
+        }
+        ui.close();
+    }
+    ui.separator();
+    for (key, label, vertical) in [("horizontal", "Horizontal", false), ("vertical", "Vertical", true)] {
+        let r = ui.radio(first.vertical == vertical, crate::i18n::tr(label));
+        app.auto.add(&format!("viewer.typeMenu.{key}"), r.rect, label);
+        if r.clicked() {
+            actions.push(("layer.setText".into(), json!({"layers": ids, "vertical": vertical})));
+            ui.close();
+        }
+    }
+    ui.separator();
+    let r = ui.button(crate::i18n::tr("Show Text Panels"));
+    app.auto.add("viewer.typeMenu.panels", r.rect, "Show Text Panels");
+    if r.clicked() {
+        actions.push(("window.panel".into(), json!({"panel": "character"})));
+        actions.push(("window.panel".into(), json!({"panel": "paragraph"})));
+        ui.close();
+    }
+    let r = ui.button(crate::i18n::tr("Reveal Source Text In Timeline"));
+    app.auto.add("viewer.typeMenu.revealSourceText", r.rect, "Reveal Source Text In Timeline");
+    if r.clicked() {
+        actions.push(("timeline.reveal.sourceText".into(), json!({"layers": ids})));
+        ui.close();
     }
 }
 
@@ -808,6 +954,91 @@ fn typing_key(ui: &egui::Ui, bump: bool) -> String {
         ui.data_mut(|d| d.insert_temp(id, n));
     }
     format!("text-typing-{n}")
+}
+
+/// A press inside the edited text layer: grab a box handle, place the caret (shift extends from
+/// `shift_anchor`), or, outside the text, commit the edit. Returns the drag it starts, if any.
+fn press_on_edited(app: &mut EffectcraftApp, ui: &egui::Ui, map: &ViewerMap, e: &Edited, pos: Pos2, shift_anchor: Option<usize>) -> Option<Drag> {
+    if let Some(h) = e.handles().iter().position(|h| e.to_screen(map, *h).distance(pos) < 7.0) {
+        let b = e.doc.box_size.unwrap_or([0.0; 2]);
+        return Some(Drag::Resize { layer: e.layer.id, handle: h, start_box: [e.doc.box_pos[0], e.doc.box_pos[1], b[0], b[1]] });
+    }
+    if e.contains(map, pos) {
+        let ci = e.hit(map, pos);
+        exec(app, "text.setSelection", json!({"anchor": shift_anchor.unwrap_or(ci), "caret": ci}));
+        typing_key(ui, true);
+        return Some(Drag::Select { layer: e.layer.id });
+    }
+    // Clicking elsewhere commits the edit.
+    exec(app, "text.endEdit", json!({}));
+    None
+}
+
+/// A press with the Type tool that missed the edited text: edit the text layer under it, or
+/// start creating a new one.
+fn press_type_tool(app: &mut EffectcraftApp, ectx: &EvalCtx, map: &ViewerMap, pos: Pos2, tool: Tool) -> Drag {
+    if let Some(e) = text_layer_at(app, ectx, map, pos, true) {
+        let ci = e.hit(map, pos);
+        exec(app, "text.edit", json!({"layer": e.layer.id.0, "caret": ci}));
+        Drag::Select { layer: e.layer.id }
+    } else {
+        Drag::Create { start: map.to_comp(pos), vertical: tool == Tool::TypeVertical }
+    }
+}
+
+/// The paragraph box after dragging `handle` by (`dx`, `dy`) in layer space.
+fn resized_box(start_box: [f64; 4], handle: usize, dx: f64, dy: f64) -> [f64; 4] {
+    let [mut x0, mut y0, w, h] = start_box;
+    let (mut x1, mut y1) = (x0 + w, y0 + h);
+    if matches!(handle, 0 | 6 | 7) {
+        x0 += dx;
+    }
+    if matches!(handle, 2..=4) {
+        x1 += dx;
+    }
+    if matches!(handle, 0..=2) {
+        y0 += dy;
+    }
+    if matches!(handle, 4..=6) {
+        y1 += dy;
+    }
+    [x0.min(x1), y0.min(y1), (x1 - x0).abs().max(4.0), (y1 - y0).abs().max(4.0)]
+}
+
+/// Keyboard routing for the text editor: while a session is live, keep the focus on it and feed
+/// it this frame's keys; otherwise release the IME and the focus.
+fn keyboard_focus(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
+    if app.session.state.text_edit.is_some() && app.dialog.is_none() && ui.is_enabled() {
+        // Register after pointer handling so new edits take focus in this frame. An inactive
+        // editor must not take Tab focus and immediately surrender it before viewer controls.
+        ui.interact(Rect::from_min_size(rect.min, vec2(1.0, 1.0)), focus_id(), egui::Sense::focusable_noninteractive());
+        ui.memory_mut(|m| {
+            m.set_focus_lock_filter(focus_id(), egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true });
+        });
+        // A session started elsewhere (menu, agent, Properties) takes the keyboard once…
+        let seen = ime_seen_id(ui.ctx().viewport_id());
+        let key = app.session.state.text_edit.as_ref().map(|e| (e.layer.0, e.session));
+        // …and gets it back when a click in the viewer or a formatting panel left nothing holding
+        // it; not merely because nothing has the focus (#831).
+        let regain = ui.memory(|m| m.focused().is_none()) && keeps_text_edit(app.ui.focused);
+        if ui.data(|d| d.get_temp::<Option<(u64, u64)>>(seen)).flatten() != key || regain {
+            ui.data_mut(|d| d.insert_temp(seen, key));
+            ui.memory_mut(|m| m.request_focus(focus_id()));
+        }
+        if ui.memory(|m| m.has_focus(focus_id())) {
+            keyboard(app, ui, rect);
+        }
+    } else {
+        // Resolve the viewport before taking the data lock: `viewport_id()`
+        // acquires the same context lock that `data_mut` holds.
+        let viewport = ui.ctx().viewport_id();
+        ui.data_mut(|d| d.insert_temp::<Option<(u64, u64)>>(ime_seen_id(viewport), None));
+        invalidate_ime_composition(ui, app);
+        clear_preedit(ui);
+        if ui.memory(|m| m.has_focus(focus_id())) {
+            ui.memory_mut(|m| m.surrender_focus(focus_id()));
+        }
+    }
 }
 
 /// Viewer hook: draws the edit overlay and handles text pointer and keyboard input. Returns
@@ -858,9 +1089,7 @@ pub fn hook(
         }
     });
     let pointer = ui.input(|i| i.pointer.interact_pos());
-    let handle_hit = |e: &Edited, s: Pos2| e.handles().iter().position(|h| e.to_screen(map, *h).distance(s) < 7.0);
 
-    // ---- press
     if pressed
         && !space_pan
         && resp.hovered()
@@ -870,30 +1099,14 @@ pub fn hook(
     {
         let mut handled = false;
         if let Some(e) = &cur {
-            if let Some(h) = handle_hit(e, pos) {
-                let b = e.doc.box_size.unwrap_or([0.0; 2]);
-                drag = Some(Drag::Resize { layer: e.layer.id, handle: h, start_box: [e.doc.box_pos[0], e.doc.box_pos[1], b[0], b[1]] });
+            let shift_anchor = if mods.shift { Some(editing.as_ref().map_or_else(|| e.hit(map, pos), |sel| sel.anchor)) } else { None };
+            if let Some(d) = press_on_edited(app, ui, map, e, pos, shift_anchor) {
+                drag = Some(d);
                 handled = true;
-            } else if e.contains(map, pos) {
-                let ci = e.hit(map, pos);
-                let anchor = if mods.shift { editing.as_ref().map_or(ci, |sel| sel.anchor) } else { ci };
-                exec(app, "text.setSelection", json!({"anchor": anchor, "caret": ci}));
-                typing_key(ui, true);
-                drag = Some(Drag::Select { layer: e.layer.id });
-                handled = true;
-            } else {
-                // Clicking elsewhere commits the edit.
-                exec(app, "text.endEdit", json!({}));
             }
         }
         if !handled && type_tool {
-            if let Some(e) = text_layer_at(app, ectx, map, pos, true) {
-                let ci = e.hit(map, pos);
-                exec(app, "text.edit", json!({"layer": e.layer.id.0, "caret": ci}));
-                drag = Some(Drag::Select { layer: e.layer.id });
-            } else {
-                drag = Some(Drag::Create { start: map.to_comp(pos), vertical: tool == Tool::TypeVertical });
-            }
+            drag = Some(press_type_tool(app, ectx, map, pos, tool));
             handled = true;
         }
         if handled {
@@ -902,7 +1115,7 @@ pub fn hook(
         }
     }
 
-    // ---- drag / release
+    // drag / release
     match drag.clone() {
         Some(Drag::Select { layer }) => {
             owns = true;
@@ -948,22 +1161,7 @@ pub fn hook(
             {
                 let (px, py) = e.to_layer(map, p);
                 let (qx, qy) = e.to_layer(map, q);
-                let (dx, dy) = (px - qx, py - qy);
-                let [mut x0, mut y0, w, h] = start_box;
-                let (mut x1, mut y1) = (x0 + w, y0 + h);
-                if matches!(handle, 0 | 6 | 7) {
-                    x0 += dx;
-                }
-                if matches!(handle, 2..=4) {
-                    x1 += dx;
-                }
-                if matches!(handle, 0..=2) {
-                    y0 += dy;
-                }
-                if matches!(handle, 4..=6) {
-                    y1 += dy;
-                }
-                let bx = [x0.min(x1), y0.min(y1), (x1 - x0).abs().max(4.0), (y1 - y0).abs().max(4.0)];
+                let bx = resized_box(start_box, handle, px - qx, py - qy);
                 exec(app, "layer.setText", json!({"layer": layer.0, "box": bx, "merge": format!("text-box-{}", layer.0)}));
             }
         }
@@ -1004,44 +1202,14 @@ pub fn hook(
         ui.data_mut(|dd| dd.insert_temp(drag_id(), d));
     }
 
-    // ---- keyboard
+    // keyboard
     // Pointer handling above may have started or switched a text target: leave the previous
     // composition's identity as a stale guard before this pass's IME events are read.
     sync_ime_target(ui, app);
     sync_ime_selection(ui, app);
-    if app.session.state.text_edit.is_some() && app.dialog.is_none() && ui.is_enabled() {
-        // Register after pointer handling so new edits take focus in this frame. An inactive
-        // editor must not take Tab focus and immediately surrender it before viewer controls.
-        ui.interact(Rect::from_min_size(resp.rect.min, vec2(1.0, 1.0)), focus_id(), egui::Sense::focusable_noninteractive());
-        ui.memory_mut(|m| {
-            m.set_focus_lock_filter(focus_id(), egui::EventFilter { tab: true, horizontal_arrows: true, vertical_arrows: true, escape: true });
-        });
-        // A session started elsewhere (menu, agent, Properties) takes the keyboard once…
-        let seen = ime_seen_id(ui.ctx().viewport_id());
-        let key = app.session.state.text_edit.as_ref().map(|e| (e.layer.0, e.session));
-        // …and gets it back when a click in the viewer or a formatting panel left nothing holding
-        // it; not merely because nothing has the focus (#831).
-        let regain = ui.memory(|m| m.focused().is_none()) && keeps_text_edit(app.ui.focused);
-        if ui.data(|d| d.get_temp::<Option<(u64, u64)>>(seen)).flatten() != key || regain {
-            ui.data_mut(|d| d.insert_temp(seen, key));
-            ui.memory_mut(|m| m.request_focus(focus_id()));
-        }
-        if ui.memory(|m| m.has_focus(focus_id())) {
-            keyboard(app, ui, resp.rect);
-        }
-    } else {
-        // Resolve the viewport before taking the data lock: `viewport_id()`
-        // acquires the same context lock that `data_mut` holds.
-        let viewport = ui.ctx().viewport_id();
-        ui.data_mut(|d| d.insert_temp::<Option<(u64, u64)>>(ime_seen_id(viewport), None));
-        invalidate_ime_composition(ui, app);
-        clear_preedit(ui);
-        if ui.memory(|m| m.has_focus(focus_id())) {
-            ui.memory_mut(|m| m.surrender_focus(focus_id()));
-        }
-    }
+    keyboard_focus(app, ui, resp.rect);
 
-    // ---- overlay
+    // overlay
     if let Some(s) = app.session.state.text_edit.clone()
         && let Some(e) = edited(app, ectx, s.layer)
     {
@@ -1050,6 +1218,29 @@ pub fn hook(
         // the end of the whole pass, after dock/script actions have had their say.
     }
     owns
+}
+
+/// Answers an IME reset that the integration completed or retired, while `custom_mutations` is on: whether `event` is
+/// one.
+fn reset_ended(app: &EffectcraftApp, ui: &egui::Ui, event: &egui::Event, custom_mutations: bool) -> bool {
+    match event {
+        egui::Event::ImeResetCompleted { request_id } => {
+            if custom_mutations {
+                complete_reset(app, ui, *request_id);
+            }
+            true
+        }
+        egui::Event::ImeResetRetired { request_id } => {
+            // The integration dropped the request and no completion will follow: ask again, or the
+            // composition stays stale forever.
+            let ctx = ui.ctx();
+            if custom_mutations && read_reset(ctx).is_some_and(|guard| !guard.suspended && guard.request == Some(*request_id)) {
+                request_reset(app, ctx);
+            }
+            true
+        }
+        _ => false,
+    }
 }
 
 /// This frame's keys, in order, into the edited text, up to a press outside the `viewer`: the
@@ -1083,10 +1274,7 @@ fn keyboard(app: &mut EffectcraftApp, ui: &mut egui::Ui, viewer: Rect) {
     ctx.input_mut(|input| input.events.retain(|event| !matches!(event, egui::Event::ImeResetCompleted { .. })));
     let mut custom_mutations = app.session.state.text_edit.is_some();
     for ev in events {
-        if let egui::Event::ImeResetCompleted { request_id } = &ev {
-            if custom_mutations {
-                complete_reset(app, ui, *request_id);
-            }
+        if reset_ended(app, ui, &ev, custom_mutations) {
             continue;
         }
         sync_ime_target(ui, app);
@@ -1219,111 +1407,7 @@ fn keyboard(app: &mut EffectcraftApp, ui: &mut egui::Ui, viewer: Rect) {
                 }
                 typing_key(ui, true);
             }
-            egui::Event::Key { key, pressed: true, modifiers: m, .. } => {
-                use egui::Key;
-                let cmd = m.command;
-                let mv = |app: &mut EffectcraftApp, to: &str| {
-                    exec(app, "text.moveCaret", json!({"to": to, "extend": m.shift}));
-                };
-                match key {
-                    Key::ArrowLeft | Key::ArrowRight if m.alt => {
-                        // Kerning at the caret, tracking over a selection.
-                        let step = if cmd { 100.0 } else { 20.0 } * if key == Key::ArrowLeft { -1.0 } else { 1.0 };
-                        let doc = layer_doc(&app.session, sel.layer).unwrap_or_default();
-                        if sel.is_empty() {
-                            if sel.caret < doc.char_len() {
-                                let cur = match doc.style_at(sel.caret).kerning {
-                                    Kerning::Manual(v) => v,
-                                    _ => 0.0,
-                                };
-                                exec(
-                                    app,
-                                    "layer.setText",
-                                    json!({"layer": sel.layer.0, "range": [sel.caret, sel.caret + 1], "kerning": cur + step, "merge": format!("text-kern-{}", sel.caret)}),
-                                );
-                            }
-                        } else {
-                            let r = sel.range();
-                            let cur = doc.style_at(r.start).tracking;
-                            exec(app, "layer.setText", json!({"layer": sel.layer.0, "range": [r.start, r.end], "tracking": cur + step, "merge": "text-track"}));
-                        }
-                    }
-                    Key::ArrowLeft => mv(app, if cmd { "wordLeft" } else { "left" }),
-                    Key::ArrowRight => mv(app, if cmd { "wordRight" } else { "right" }),
-                    Key::ArrowUp => mv(app, if cmd { "paraUp" } else { "up" }),
-                    Key::ArrowDown => mv(app, if cmd { "paraDown" } else { "down" }),
-                    Key::Home => mv(app, if cmd { "start" } else { "lineStart" }),
-                    Key::End => mv(app, if cmd { "end" } else { "lineEnd" }),
-                    Key::Backspace => {
-                        let k = typing_key(ui, false);
-                        let before = ime_stamp(app, &ctx);
-                        if exec(app, "text.delete", json!({"word": cmd || m.alt, "merge": k})).is_some() {
-                            note_ime_application_edit(app, &ctx, before);
-                        }
-                    }
-                    Key::Delete => {
-                        let k = typing_key(ui, false);
-                        let before = ime_stamp(app, &ctx);
-                        if exec(app, "text.delete", json!({"direction": "forward", "word": cmd || m.alt, "merge": k})).is_some() {
-                            note_ime_application_edit(app, &ctx, before);
-                        }
-                    }
-                    Key::Enter if cmd => {
-                        exec(app, "text.endEdit", json!({}));
-                    }
-                    Key::Enter => {
-                        let k = typing_key(ui, false);
-                        let before = ime_stamp(app, &ctx);
-                        if exec(app, "text.insert", json!({"text": "\n", "merge": k})).is_some() {
-                            note_ime_application_edit(app, &ctx, before);
-                        }
-                    }
-                    Key::Tab => {
-                        let k = typing_key(ui, false);
-                        let before = ime_stamp(app, &ctx);
-                        if exec(app, "text.insert", json!({"text": "\t", "merge": k})).is_some() {
-                            note_ime_application_edit(app, &ctx, before);
-                        }
-                    }
-                    Key::Escape => {
-                        exec(app, "text.endEdit", json!({}));
-                    }
-                    // The editor owns exactly Cmd/Ctrl+A (Select All) and Cmd/Ctrl+Z with or
-                    // without Shift (Undo, Redo). Other modifiers on those keys aren't editing
-                    // chords, so they fall through to the binding match below: Shift+A is
-                    // Deselect All's default, and Alt variants are free for a rebound one.
-                    Key::A if cmd && !m.shift && !m.alt => {
-                        exec(app, "text.setSelection", json!({"select": "all"}));
-                    }
-                    Key::Z if cmd && !m.alt => {
-                        let before = ime_stamp(app, &ctx);
-                        if crate::menus::invoke(app, &ctx, if m.shift { "edit.redo" } else { "edit.undo" }, json!({})).is_ok() {
-                            note_ime_application_edit(app, &ctx, before);
-                        }
-                    }
-                    Key::Comma | Key::Period if cmd && m.shift => {
-                        let doc = layer_doc(&app.session, sel.layer).unwrap_or_default();
-                        let r = sel.range();
-                        let size = sel.pending.as_ref().map_or_else(|| doc.style_at(r.start).size, |p| p.size);
-                        let ns = (size + if key == Key::Period { 2.0 } else { -2.0 }).max(1.0);
-                        exec(app, "layer.setText", json!({"layer": sel.layer.0, "range": [r.start, r.end], "size": ns}));
-                    }
-                    // The app-wide shortcut dispatcher is skipped while this editor holds the
-                    // keyboard, so the Deselect All chord (Cmd/Ctrl+Shift+A or F2 by default)
-                    // must be matched here and run through the command dispatcher like undo
-                    // above. Matching the command's current binding, not a fixed key, keeps
-                    // rebound shortcuts working and gives every route one final state; the
-                    // forwarding test also refuses chords a focused editor must never surrender
-                    // (see `forwardable_during_text_edit`).
-                    _ if crate::menus::chord_matches(&app.session, "edit.deselectAll", key, m) && crate::menus::forwardable_during_text_edit(m, key) => {
-                        let _ = crate::menus::invoke(app, &ctx, "edit.deselectAll", json!({}));
-                    }
-                    _ => {}
-                }
-                if !matches!(key, Key::Backspace | Key::Delete | Key::Enter | Key::Tab) {
-                    typing_key(ui, true);
-                }
-            }
+            egui::Event::Key { key, pressed: true, modifiers: m, .. } => key_event(app, ui, &ctx, &sel, key, m),
             _ => {}
         }
         let route_ended = app.session.state.text_edit.is_none() || app.dialog.is_some();
@@ -1341,6 +1425,125 @@ fn keyboard(app: &mut EffectcraftApp, ui: &mut egui::Ui, viewer: Rect) {
             suspend_reset(&ctx);
             custom_mutations = false;
         }
+    }
+}
+
+/// An application key press in the edited text: caret moves, deletes, insertions, formatting and
+/// the editor's own chords.
+fn key_event(
+    app: &mut EffectcraftApp,
+    ui: &egui::Ui,
+    ctx: &egui::Context,
+    sel: &effectcraft_engine::commands::text_edit::TextEdit,
+    key: egui::Key,
+    m: egui::Modifiers,
+) {
+    use egui::Key;
+    let cmd = m.command;
+    let mv = |app: &mut EffectcraftApp, to: &str| {
+        exec(app, "text.moveCaret", json!({"to": to, "extend": m.shift}));
+    };
+    match key {
+        Key::ArrowLeft | Key::ArrowRight if m.alt => {
+            // Kerning at the caret, tracking over a selection.
+            let step = if cmd { 100.0 } else { 20.0 } * if key == Key::ArrowLeft { -1.0 } else { 1.0 };
+            let doc = layer_doc(&app.session, sel.layer).unwrap_or_default();
+            if sel.is_empty() {
+                if sel.caret < doc.char_len() {
+                    let cur = match doc.style_at(sel.caret).kerning {
+                        Kerning::Manual(v) => v,
+                        _ => 0.0,
+                    };
+                    exec(
+                        app,
+                        "layer.setText",
+                        json!({"layer": sel.layer.0, "range": [sel.caret, sel.caret + 1], "kerning": cur + step, "merge": format!("text-kern-{}", sel.caret)}),
+                    );
+                }
+            } else {
+                let r = sel.range();
+                let cur = doc.style_at(r.start).tracking;
+                exec(app, "layer.setText", json!({"layer": sel.layer.0, "range": [r.start, r.end], "tracking": cur + step, "merge": "text-track"}));
+            }
+        }
+        Key::ArrowLeft => mv(app, if cmd { "wordLeft" } else { "left" }),
+        Key::ArrowRight => mv(app, if cmd { "wordRight" } else { "right" }),
+        Key::ArrowUp => mv(app, if cmd { "paraUp" } else { "up" }),
+        Key::ArrowDown => mv(app, if cmd { "paraDown" } else { "down" }),
+        Key::Home => mv(app, if cmd { "start" } else { "lineStart" }),
+        Key::End => mv(app, if cmd { "end" } else { "lineEnd" }),
+        Key::Backspace => {
+            let k = typing_key(ui, false);
+            let before = ime_stamp(app, ctx);
+            if exec(app, "text.delete", json!({"word": cmd || m.alt, "merge": k})).is_some() {
+                note_ime_application_edit(app, ctx, before);
+            }
+        }
+        Key::Delete => {
+            let k = typing_key(ui, false);
+            let before = ime_stamp(app, ctx);
+            if exec(app, "text.delete", json!({"direction": "forward", "word": cmd || m.alt, "merge": k})).is_some() {
+                note_ime_application_edit(app, ctx, before);
+            }
+        }
+        Key::Enter if cmd => {
+            exec(app, "text.endEdit", json!({}));
+        }
+        Key::Enter => {
+            let k = typing_key(ui, false);
+            let before = ime_stamp(app, ctx);
+            if exec(app, "text.insert", json!({"text": "\n", "merge": k})).is_some() {
+                note_ime_application_edit(app, ctx, before);
+            }
+        }
+        Key::Tab => {
+            let k = typing_key(ui, false);
+            let before = ime_stamp(app, ctx);
+            if exec(app, "text.insert", json!({"text": "\t", "merge": k})).is_some() {
+                note_ime_application_edit(app, ctx, before);
+            }
+        }
+        Key::Escape => {
+            exec(app, "text.endEdit", json!({}));
+        }
+        // The editor owns exactly Cmd/Ctrl+A (Select All) and Cmd/Ctrl+Z with or
+        // without Shift (Undo, Redo). Other modifiers on those keys aren't editing
+        // chords, so they fall through to the binding match below: Shift+A is
+        // Deselect All's default, and Alt variants are free for a rebound one.
+        Key::A if cmd && !m.shift && !m.alt => {
+            exec(app, "text.setSelection", json!({"select": "all"}));
+        }
+        Key::Z if cmd && !m.alt => {
+            let before = ime_stamp(app, ctx);
+            if crate::menus::invoke(app, ctx, if m.shift { "edit.redo" } else { "edit.undo" }, json!({})).is_ok() {
+                note_ime_application_edit(app, ctx, before);
+            }
+        }
+        Key::Comma | Key::Period if cmd && m.shift => {
+            let doc = layer_doc(&app.session, sel.layer).unwrap_or_default();
+            let r = sel.range();
+            let size = sel.pending.as_ref().map_or_else(|| doc.style_at(r.start).size, |p| p.size);
+            let ns = (size + if key == Key::Period { 2.0 } else { -2.0 }).max(1.0);
+            exec(app, "layer.setText", json!({"layer": sel.layer.0, "range": [r.start, r.end], "size": ns}));
+        }
+        // The app-wide shortcut dispatcher is skipped while this editor holds the
+        // keyboard, so commands that end the edit by moving the selection — Deselect
+        // All (Cmd/Ctrl+Shift+A or F2 by default) and Duplicate (Cmd/Ctrl+D) — must be
+        // matched here and run through the command dispatcher like undo above.
+        // Matching each command's current binding, not a fixed key, keeps rebound
+        // shortcuts working and gives every route one final state; a chord bound to
+        // both commands resolves in list order. The forwarding test also refuses
+        // chords a focused editor must never surrender (see
+        // `forwardable_during_text_edit`).
+        _ if crate::menus::forwardable_during_text_edit(m, key)
+            && let Some(cmd_id) = ["edit.deselectAll", "edit.duplicate"].into_iter().find(|id| crate::menus::chord_matches(&app.session, id, key, m)) =>
+        {
+            let _ = crate::menus::invoke(app, ctx, cmd_id, json!({}));
+        }
+        _ => {}
+    }
+    if !matches!(key, Key::Backspace | Key::Delete | Key::Enter | Key::Tab) {
+        typing_key(ui, true);
     }
 }
 

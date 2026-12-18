@@ -1,8 +1,15 @@
-use super::*;
+use super::{Comp, CompSelection, Event, ItemId, LayerId, Result, Session, Tick, Value, commands};
 
-/// `t` as a current time of `comp`: a frame within its duration.
+/// `t` as a current time of `comp`: a frame within its duration. The last frame is the last one
+/// that starts before the end, so a final partial frame (a duration off the frame grid after a
+/// frame-rate change) stays reachable; on the grid it is `duration - frame_duration`.
 fn comp_frame_at(comp: &Comp, t: Tick) -> Tick {
-    comp.frame_rate.snap_nearest(t.min(comp.duration - comp.frame_duration()).max(Tick::ZERO))
+    let last = comp.frame_rate.snap(comp.duration - Tick(1)).max(Tick::ZERO);
+    comp.frame_rate.snap_nearest(t.max(Tick::ZERO)).min(last)
+}
+
+fn mask_exists(project: &crate::Project, comp: ItemId, layer: LayerId, mask: crate::Uid) -> bool {
+    project.comp(comp).and_then(|c| c.layer(layer)).and_then(|l| l.masks()).is_some_and(|m| m.groups().any(|g| g.uid == mask))
 }
 
 impl Session {
@@ -22,12 +29,58 @@ impl Session {
     /// when the snapshot was taken; if one is open after the replacement it is treated as an
     /// unverified document replacement, so it never inherits an old composition.
     pub fn sanitize_after_replacement(&mut self, before: Option<&commands::text_edit::EditorSnapshot>) {
+        let project = self.project.clone();
+        self.retain_mask_targets_in(&project);
+        self.retain_camera_picks_in(&project);
         self.sanitize_state();
         commands::text_edit::after_replacement(self, before);
     }
 
+    /// Let go of cameras picked in a 3D View menu that the restored state lacks: undo can rewind
+    /// the layer id allocator, and a camera created next with the same id is not the one picked.
+    /// The same goes for the camera a locked viewer keeps; the viewer itself stays.
+    pub(crate) fn retain_camera_picks_in(&mut self, project: &crate::Project) {
+        let is_camera = |comp: ItemId, id: &LayerId| project.comp(comp).and_then(|c| c.layer(*id)).is_some_and(|l| l.is_camera());
+        for (cid, views) in &mut self.state.views3d {
+            views.cameras.retain(|pos, id| *pos < 4 && is_camera(*cid, id));
+        }
+        if let Some(lv) = self.state.locked_viewer.as_mut()
+            && lv.camera.is_some_and(|id| !is_camera(lv.comp, &id))
+        {
+            lv.camera = None;
+        }
+    }
+
+    pub fn track_mask_target(&mut self, comp: ItemId, layer: LayerId, mask: crate::Uid) -> std::sync::Arc<crate::MaskTarget> {
+        let target = std::sync::Arc::new(crate::MaskTarget { comp, layer, mask });
+        self.mask_target = std::sync::Arc::downgrade(&target);
+        target
+    }
+
+    pub fn tracks_mask(&self, target: &std::sync::Arc<crate::MaskTarget>) -> bool {
+        self.mask_target.ptr_eq(&std::sync::Arc::downgrade(target)) && mask_exists(&self.project, target.comp, target.layer, target.mask)
+    }
+
+    /// Drop reveals for removed masks before the restored allocator can reuse their IDs.
+    pub(crate) fn retain_mask_targets_in(&mut self, project: &crate::Project) {
+        if self.mask_target.upgrade().is_some_and(|t| !mask_exists(project, t.comp, t.layer, t.mask)) {
+            self.mask_target = Default::default();
+        }
+        self.events.retain(|event| {
+            let Event::Frontend { command, params } = event else { return true };
+            if command != "timeline.revealMask" {
+                return true;
+            }
+            let id = |k: &str| params.get(k).and_then(Value::as_u64);
+            matches!((id("comp"), id("layer"), id("mask")), (Some(c), Some(l), Some(m)) if mask_exists(project, ItemId(c), LayerId(l), m))
+        });
+    }
+
     /// Drop selections that no longer exist. Each comp keeps its own selection (#1001); a layer id
     /// counts only inside the comp that owns it, so the active comp never sees another comp's layers.
+    /// Validate property UIDs too: undo can remove a control and rewind the allocator, so keeping
+    /// its selection could silently select a different property when the UID is reused. Group
+    /// selections remain valid even though groups are not leaf properties.
     pub fn sanitize_state(&mut self) {
         let p = self.project.clone();
         self.state.open_comps.retain(|c| p.comp(*c).is_some());
@@ -35,8 +88,8 @@ impl Session {
             let Some(c) = p.comp(*cid) else { return false };
             let ids: Vec<LayerId> = c.layers.iter().map(|l| l.id).collect();
             sel.layers.retain(|l| ids.contains(l));
-            sel.props.retain(|(l, _)| ids.contains(l));
-            sel.keys.retain(|k| ids.contains(&k.layer));
+            sel.props.retain(|(lid, uid)| c.layer(*lid).is_some_and(|l| l.props.find(*uid).is_some() || l.props.find_group(*uid).is_some()));
+            sel.keys.retain(|k| c.layer(k.layer).is_some_and(|l| l.props.find(k.prop).is_some()));
             sel.vertices.retain(|v| ids.contains(&v.layer));
             !sel.is_empty()
         });
@@ -49,11 +102,11 @@ impl Session {
                 self.recall_selection(id);
             }
         }
-        if let Some(c) = self.active_comp() {
+        if let Some(c) = self.state.active_comp.and_then(|cid| p.comp(cid)) {
             let ids: Vec<LayerId> = c.layers.iter().map(|l| l.id).collect();
             self.state.selected_layers.retain(|l| ids.contains(l));
-            self.state.selected_props.retain(|(l, _)| ids.contains(l));
-            self.state.selected_keys.retain(|k| ids.contains(&k.layer));
+            self.state.selected_props.retain(|(lid, uid)| c.layer(*lid).is_some_and(|l| l.props.find(*uid).is_some() || l.props.find_group(*uid).is_some()));
+            self.state.selected_keys.retain(|k| c.layer(k.layer).is_some_and(|l| l.props.find(k.prop).is_some()));
             self.state.selected_vertices.retain(|v| ids.contains(&v.layer));
         }
         if let Some((l, t)) = self.state.current_track
@@ -95,16 +148,21 @@ impl Session {
     /// editor is open, so playback with no text editor does no text copying.
     pub fn set_time(&mut self, t: Tick) {
         if let Some(c) = self.state.active_comp {
-            let t = self.project.comp(c).map_or(t, |comp| comp_frame_at(comp, t));
-            let edited = commands::text_edit::active_editor_snapshot(self);
-            self.state.times.insert(c, t);
-            if self.prefs.general.sync_time_related_items {
-                // Direct call: this `set_time` owns the editor snapshot for both time changes,
-                // so a synced move does not take a second snapshot or start a second epoch.
-                self.sync_related_times_inner(c, t);
-            }
-            commands::text_edit::after_external_change(self, edited.as_ref());
+            self.set_time_of(c, t);
         }
+    }
+
+    /// Move `comp`'s current time, as [`Session::set_time`] does for the active comp.
+    pub fn set_time_of(&mut self, c: ItemId, t: Tick) {
+        let t = self.project.comp(c).map_or(t, |comp| comp_frame_at(comp, t));
+        let edited = commands::text_edit::active_editor_snapshot(self);
+        self.state.times.insert(c, t);
+        if self.prefs.general.sync_time_related_items {
+            // Direct call: this `set_time_of` owns the editor snapshot for both time changes,
+            // so a synced move does not take a second snapshot or start a second epoch.
+            self.sync_related_times_inner(c, t);
+        }
+        commands::text_edit::after_external_change(self, edited.as_ref());
     }
 
     /// Settings ▸ General ▸ Synchronize Time of All Related Items: moving the current time of
@@ -120,8 +178,8 @@ impl Session {
 
     /// Sets the time of every comp related to `comp` through precomp layers: down into the comps
     /// it nests (through each layer's timing) and up into the comps nesting it. A seen-set keeps
-    /// cycles and diamonds finite; each found time is clamped to its comp's last frame, snapped to
-    /// the nearest frame and stored in `state.times`. The caller owns the text-editor boundary.
+    /// cycles and diamonds finite; each found time goes through [`comp_frame_at`] (as a direct move
+    /// does) and is stored in `state.times`. The caller owns the text-editor boundary.
     fn sync_related_times_inner(&mut self, comp: ItemId, t: Tick) {
         let mut seen = std::collections::BTreeSet::from([comp]);
         let mut todo = vec![(comp, t)];
@@ -151,7 +209,7 @@ impl Session {
         }
         for (cid, ct) in found {
             if let Some(c) = self.project.comp(cid) {
-                let ct = c.frame_rate.snap_nearest(ct.clamp(Tick::ZERO, (c.duration - c.frame_duration()).max(Tick::ZERO)));
+                let ct = comp_frame_at(c, ct);
                 self.state.times.insert(cid, ct);
             }
         }
@@ -263,13 +321,59 @@ impl Session {
         self.open_comp(active);
     }
 
-    /// The 3D view camera of a comp's viewer (None = the active camera).
+    /// The 3D view camera of a comp's viewer (None = the active camera). A picked camera layer is
+    /// evaluated at the comp's playhead time.
     pub fn view_camera(&self, comp: ItemId) -> Option<effectcraft_render::three_d::CameraState> {
         let c = self.project.comp(comp)?;
         if !c.has_3d() {
             return None;
         }
+        let views = self.state.views3d.get(&comp)?;
+        let t = self.time_of(comp);
+        // A camera layer picked by name looks through that layer; the active camera needs no override.
+        if let Some(layer) = views.through_camera(c, t, views.active()).filter(|l| c.active_camera(t).map(|a| a.id) != Some(l.id)) {
+            let ctx = effectcraft_render::EvalCtx {
+                project: &self.project,
+                comp_id: comp,
+                comp: c,
+                time: t,
+                expr: self.expr.as_deref(),
+                footage: None,
+                property_overrides: &[],
+                media_overrides: &[],
+                reads: None,
+            };
+            return Some(effectcraft_render::three_d::camera::layer_camera(&ctx, layer));
+        }
+        views.override_camera(c.width as f64, c.height as f64)
+    }
+
+    /// The 3D view override of a comp's viewer that does not depend on time: a custom view's
+    /// camera (None = the comp's own camera, or a picked camera layer: see
+    /// [`Session::view_camera_layer`]).
+    pub fn view_override(&self, comp: ItemId) -> Option<effectcraft_render::three_d::CameraState> {
+        let c = self.project.comp(comp)?;
+        if !c.has_3d() {
+            return None;
+        }
         self.state.views3d.get(&comp)?.override_camera(c.width as f64, c.height as f64)
+    }
+
+    /// The camera layer the main view of a comp's viewer looks through when it was picked by name
+    /// in the 3D View menu. It is evaluated at each frame's own time by the renderer
+    /// ([`effectcraft_render::RenderOpts::camera`]), so frames of other times use the camera as
+    /// it is then.
+    pub fn view_camera_layer(&self, comp: ItemId) -> Option<effectcraft_project::LayerId> {
+        let c = self.project.comp(comp)?;
+        if !c.has_3d() {
+            return None;
+        }
+        let views = self.state.views3d.get(&comp)?;
+        let active = views.active();
+        if views.view_at(active) != effectcraft_render::three_d::View3D::ActiveCamera {
+            return None;
+        }
+        views.picked_camera(c, active).map(|l| l.id)
     }
 
     /// Resolve a comp reference (item id number or name; `None`/null = the active comp).

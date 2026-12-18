@@ -1,6 +1,6 @@
-use super::geometry::{cam_state, l2c, parent_inverse};
+use super::geometry::{cam_state, l2c, parent_inverse, project_segment};
 use super::gesture::{Gesture, pen_id};
-use super::*;
+use super::{CameraState, Color32, EffectcraftApp, EvalCtx, Layer, LayerId, Mat3, Pos2, Rect, Stroke, Tool, ViewerMap, gv2, json, ov, three_d, vec2, vt};
 
 /// The position change per comp pixel of drag (x, y) that moves a layer by `dir` when the
 /// pointer covers the axis' on-screen vector `s` (comp px); drag across the axis is ignored.
@@ -19,11 +19,56 @@ pub(super) fn axis_at(hits: &[(LayerId, [Pos2; 2], [f64; 3], [f64; 3])], p: Pos2
     hits.iter().filter(|h| dist(h.1) < 6.0).min_by(|a, b| dist(a.1).total_cmp(&dist(b.1))).copied()
 }
 
+/// One arrow of a 3D layer's axis gizmo.
+pub(super) struct Arrow {
+    /// `x`, `y` or `z`.
+    pub(super) name: &'static str,
+    pub(super) color: Color32,
+    /// Screen points; the tail is on the anchor point.
+    pub(super) tail: Pos2,
+    pub(super) tip: Pos2,
+    /// Position change per comp pixel of drag in x and y that moves the layer along the arrow.
+    pub(super) drag: ([f64; 3], [f64; 3]),
+}
+
+/// The axis gizmo of 3D layer `l` with anchor point `a`, 60 points long, through the current 3D
+/// view (`VIEW_CAM`) and `map`: the active pane's and the side panes' of a view layout alike.
+/// The axes are clipped at the camera's near plane (#572); an axis pointing at the camera (Z in
+/// the default front view) projects to a dot and gets a short diagonal stub instead, so it can
+/// still be grabbed.
+pub(super) fn axis_arrows(ectx: &EvalCtx, l: &Layer, a: [f64; 3], map: &ViewerMap) -> Vec<Arrow> {
+    use effectcraft_engine::geom::vec3;
+    let zoom = map.zoom as f64;
+    let w = ectx.world_matrix(l);
+    let pc = cam_state(ectx).projection(map.comp[0] as f64, map.comp[1] as f64) * w;
+    let a3 = vec3(a[0], a[1], a[2]);
+    let len = 60.0 / zoom;
+    let pinv = parent_world_inverse(ectx, l).unwrap_or_default();
+    let axes = [
+        (vec3(len, 0.0, 0.0), Color32::from_rgb(0xe0, 0x50, 0x50), "x"),
+        (vec3(0.0, len, 0.0), Color32::from_rgb(0x60, 0xd0, 0x60), "y"),
+        (vec3(0.0, 0.0, len), Color32::from_rgb(0x50, 0x8c, 0xf0), "z"),
+    ];
+    axes.into_iter()
+        .filter_map(|(axis, color, name)| {
+            let [o, e] = project_segment(&pc, a3, a3 + axis)?;
+            let mut s = [e[0] - o[0], e[1] - o[1]];
+            if (s[0] * s[0] + s[1] * s[1]).sqrt() * zoom < 12.0 {
+                let k = 24.0 / zoom;
+                s = [k, -k];
+            }
+            let dir = pinv.apply_vec(w.apply_vec(axis));
+            let (tail, tip) = (map.to_screen(o), map.to_screen([o[0] + s[0], o[1] + s[1]]));
+            Some(Arrow { name, color, tail, tip, drag: axis_drag([dir.x, dir.y, dir.z], s) })
+        })
+        .collect()
+}
+
 /// World to parent space for a 3D layer (identity without a parent).
-pub(super) fn parent_world_inverse(ctx: &EvalCtx, l: &Layer) -> effectcraft_engine::geom::Mat4 {
+pub(super) fn parent_world_inverse(ctx: &EvalCtx, l: &Layer) -> Option<effectcraft_engine::geom::Mat4> {
     match l.parent.and_then(|p| ctx.comp.layer(p)) {
-        Some(p) => ctx.world_matrix(p).inverse().unwrap_or_default(),
-        None => effectcraft_engine::geom::Mat4::IDENTITY,
+        Some(p) => ctx.world_matrix(p).inverse(),
+        None => Some(effectcraft_engine::geom::Mat4::IDENTITY),
     }
 }
 
@@ -40,15 +85,40 @@ pub(super) fn drag_axes(ctx: &EvalCtx, l: &Layer) -> ([f64; 3], [f64; 3]) {
     let anchor = l.transform().map(|tr| ctx.v3(l, tr, "anchor", [0.0; 3])).unwrap_or([0.0; 3]);
     let wp = ctx.world_matrix(l).apply(anchor.into());
     let k = if cam.ortho { 1.0 / cam.zoom.max(1e-9) } else { cam.depth(wp).max(1.0) / cam.zoom.max(1e-9) };
-    let pinv = parent_world_inverse(ctx, l);
+    let pinv = parent_world_inverse(ctx, l).unwrap_or_default();
     let a = pinv.apply_vec(cam.right() * k);
     let b = pinv.apply_vec(cam.down() * k);
     ([a.x, a.y, a.z], [b.x, b.y, b.z])
 }
 
-/// Wireframes of cameras (frustum, point of interest) and lights (position, direction) as seen
-/// through the current 3D view.
-/// Camera and light wireframes seen through `cam` (`through_active`: `cam` is the active camera,
+/// A selected light's Position or Point of Interest in the current view.
+#[derive(Clone, Copy)]
+pub(super) struct LightHandle {
+    pub layer: LayerId,
+    pub rect: Rect,
+    pub field: &'static str,
+    pub world: effectcraft_engine::geom::Vec3,
+    parent_inverse: effectcraft_engine::geom::Mat4,
+}
+
+/// The nearest light handle under the pointer. The source wins when source and target overlap.
+pub(super) fn light_handle_at(handles: &[LightHandle], p: Pos2) -> Option<LightHandle> {
+    handles.iter().filter(|h| h.rect.contains(p)).min_by(|a, b| a.rect.center().distance_sq(p).total_cmp(&b.rect.center().distance_sq(p))).copied()
+}
+
+pub(super) fn begin_light_drag(ectx: &EvalCtx, h: LightHandle, start: [f64; 2]) -> Option<Gesture> {
+    let layer = ectx.comp.layer(h.layer)?;
+    let tr = layer.transform()?;
+    let cam = cam_state(ectx);
+    let scale = if cam.ortho { 1.0 } else { cam.depth(h.world) } / cam.zoom.max(1e-9);
+    let ax = h.parent_inverse.apply_vec(cam.right() * scale);
+    let ay = h.parent_inverse.apply_vec(cam.down() * scale);
+    let initial = ectx.v3(layer, tr, h.field, [0.0; 3]);
+    let path = if h.field == "poi" { "transform/poi" } else { "transform/position" };
+    Some(Gesture::Light { layer: h.layer, path, start, initial, ax: [ax.x, ax.y, ax.z], ay: [ay.x, ay.y, ay.z] })
+}
+
+/// Camera and light wireframes seen through `cam` (`through`: the camera layer `cam` belongs to,
 /// which is then not drawn). `pane` names the automation ids: `None` for the main view
 /// (`viewer.camera.<id>`), `Some(view)` for a view of a 2- or 4-view layout
 /// (`viewer.view.<view>.camera.<id>`).
@@ -60,13 +130,13 @@ pub(super) fn draw_rigs(
     ectx: &EvalCtx,
     selected: &[LayerId],
     cam: CameraState,
-    through_active: bool,
+    through: Option<LayerId>,
     pane: Option<&str>,
+    mut light_handles: Option<&mut Vec<LightHandle>>,
 ) {
     use effectcraft_engine::geom::Vec3;
     use effectcraft_engine::project::{LayerSource, LightKind};
     let (w, h) = (ectx.comp.width as f64, ectx.comp.height as f64);
-    let active = ectx.comp.active_camera(ectx.time).map(|c| c.id);
     let prefix = pane.map(|v| format!("viewer.view.{v}.")).unwrap_or_else(|| "viewer.".to_string());
     let proj = |p: Vec3| cam.project(w, h, p).map(|v| map.to_screen([v.x, v.y]));
     let seg = |a: Vec3, b: Vec3, stroke: Stroke| {
@@ -84,7 +154,7 @@ pub(super) fn draw_rigs(
             Some(three_d::camera::parent_world(ectx, l).apply(ectx.value(l, pr).as_vec3().into()))
         };
         if l.is_camera() {
-            if through_active && Some(l.id) == active {
+            if Some(l.id) == through {
                 continue;
             }
             let zoom = l.props.prop("cameraOptions/zoom").map(|p| ectx.value(l, p).as_f64()).unwrap_or(1000.0);
@@ -111,21 +181,50 @@ pub(super) fn draw_rigs(
             if kind == LightKind::Ambient {
                 continue;
             }
-            let Some(s) = proj(eye) else { continue };
-            painter.circle_stroke(s, 6.0, stroke);
-            for i in 0..8 {
-                let a = i as f32 * std::f32::consts::FRAC_PI_4;
-                let d = vec2(a.cos(), a.sin());
-                painter.line_segment([s + d * 8.0, s + d * 12.0], stroke);
+            if let Some(s) = proj(eye) {
+                painter.circle_stroke(s, 6.0, stroke);
+                for i in 0..8 {
+                    let a = i as f32 * std::f32::consts::FRAC_PI_4;
+                    let d = vec2(a.cos(), a.sin());
+                    painter.line_segment([s + d * 8.0, s + d * 12.0], stroke);
+                }
+                app.auto.add(&format!("{prefix}light.{}", l.id.0), Rect::from_center_size(s, vec2(16.0, 16.0)), &l.name);
             }
+            let point = poi(l);
             if matches!(kind, LightKind::Spot | LightKind::Parallel) {
-                let target = poi(l).unwrap_or(eye + fwd * 300.0);
+                let target = point.unwrap_or(eye + fwd * 300.0);
                 seg(eye, target, Stroke::new(1.0, col.gamma_multiply(0.7)));
                 if let Some(q) = proj(target) {
                     painter.circle_stroke(q, 3.0, stroke);
                 }
             }
-            app.auto.add(&format!("{prefix}light.{}", l.id.0), Rect::from_center_size(s, vec2(16.0, 16.0)), &l.name);
+            if sel
+                && kind != LightKind::Environment
+                && l.switches.video
+                && !l.switches.locked
+                && let (Some(handles), Some(tr)) = (light_handles.as_deref_mut(), l.transform())
+                && let Some(parent_inverse) = parent_world_inverse(ectx, l)
+            {
+                for (field, key, label, world) in
+                    [("position", "position", "Light Position", Some(eye)), ("poi", "pointOfInterest", "Light Point of Interest", point)]
+                {
+                    let editable = if field == "position" && tr.get("positionX").is_some() {
+                        ["positionX", "positionY", "positionZ"].iter().filter_map(|id| tr.get(id)).all(|p| !p.has_expression())
+                    } else {
+                        tr.get(field).is_some_and(|p| !p.has_expression())
+                    };
+                    if editable
+                        && let Some(world) = world
+                        && let Some(at) = proj(world).filter(|at| map.area.contains(*at))
+                    {
+                        let hit = Rect::from_center_size(at, vec2(24.0, 24.0));
+                        let mark = Rect::from_center_size(at, vec2(10.0, 10.0));
+                        painter.rect_stroke(mark, 1.0, Stroke::new(2.0, app.tokens.text), egui::StrokeKind::Inside);
+                        handles.push(LightHandle { layer: l.id, rect: hit, field, world, parent_inverse });
+                        app.auto.add(&format!("{prefix}light.{}.{key}", l.id.0), hit, label);
+                    }
+                }
+            }
         }
     }
 }
@@ -137,14 +236,18 @@ pub(super) fn draw_rigs(
 /// layer, or a new shape layer when nothing is selected. The placed point snaps.
 /// Add a Position keyframe at a motion path's frame, keeping the path where it is.
 pub(super) fn add_motion_key(app: &mut EffectcraftApp, f: ov::PathFrame) {
-    if let Err(e) = app.session.execute("prop.addKey", json!({"layer": f.layer.0, "prop": f.prop, "time": f.time.seconds()})) {
-        app.ui.status = e.to_string();
+    // Separated dimensions: the key goes on X and Y Position.
+    for prop in f.axes.map_or_else(|| vec![f.prop], Vec::from) {
+        if let Err(e) = app.session.execute("prop.addKey", json!({"layer": f.layer.0, "prop": prop, "time": f.time.seconds()})) {
+            app.ui.status = e.to_string();
+        }
     }
 }
 
-/// Select only the motion path's keyframe `k` (what the vertex tools act on).
+/// Select only the motion path's keyframe `k` (what the vertex tools act on; with separated
+/// dimensions, the X and Y Position keys at its time).
 pub(super) fn select_motion_key(app: &mut EffectcraftApp, k: &ov::KeyHit) -> bool {
-    app.session.execute("keys.select", json!({"keys": [{"layer": k.layer.0, "prop": k.prop, "time": k.time.seconds()}]})).is_ok()
+    app.session.execute("keys.select", json!({"keys": k.select_entries()})).is_ok()
 }
 
 /// The pointer for a Pen slot tool: the tool's own pen, the Pen showing Add Vertex's over a path

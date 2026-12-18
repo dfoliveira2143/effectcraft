@@ -37,6 +37,8 @@ pub(crate) fn label_keys(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("keys.label", "select keyframes first"));
     }
     let cid = comp_id(s, p)?;
+    let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
+    let keys = super::prop::editable_keys(comp, &keys);
     let n = s.edit("Keyframe Label", None, |proj, _| {
         let mut n = 0;
         for k in &keys {
@@ -107,7 +109,7 @@ fn audio_to_keys(s: &mut Session, p: &Value) -> Result<Value> {
                 fx.children.push(g.into());
             }
             proj.next_id = next;
-            st.selected_layers = vec![lid];
+            super::layer::set_layers(st, vec![lid]);
             Ok(())
         })?;
         Ok(json!({"layer": nl, "frames": rows.len(), "peak": peak}))

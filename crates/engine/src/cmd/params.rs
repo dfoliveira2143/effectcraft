@@ -1,4 +1,4 @@
-use super::*;
+use super::{Comp, EngineError, ItemId, Layer, LayerId, Result, Session, Tick, Value};
 
 /// Hand a frontend-only command to the UI ([`crate::Event::Frontend`]).
 pub(crate) fn frontend(s: &mut Session, id: &str, p: &Value) -> Result<Value> {
@@ -58,6 +58,12 @@ pub(crate) fn selected_leaf_props(s: &Session) -> Vec<(LayerId, effectcraft_proj
     out
 }
 
+/// A popup's `[{value, label}]`, as `effect.list`, `prop.get` and `layer.tree` report it.
+/// Engine/MCP popup values are zero-based; JSX exposes one-based values.
+pub(crate) fn popup_options(options: &[String]) -> Value {
+    serde_json::json!(options.iter().enumerate().map(|(value, label)| serde_json::json!({"value": value, "label": label})).collect::<Vec<_>>())
+}
+
 // ---------- params ----------
 
 pub(crate) fn bad(cmd: &str, msg: impl Into<String>) -> EngineError {
@@ -106,9 +112,45 @@ fn digits_id(s: &str) -> Option<u64> {
     s.parse().ok()
 }
 
-/// Resolve a layer reference: id (number), `#n` / index (1-based), or name. An all-digit string
-/// that names no layer is resolved as the number it spells.
+/// An id-only reference: `"@57"`, that is `@` and one or more ASCII digits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IdRef {
+    /// The digits fit a `u64`: the id (or uid) they spell.
+    Id(u64),
+    /// The digits are past `u64`: no item has such an id, so the reference names nothing.
+    TooBig,
+}
+
+impl IdRef {
+    /// The id this reference spells, `None` when it is past `u64` and so names nothing.
+    pub(crate) fn uid(self) -> Option<u64> {
+        match self {
+            IdRef::Id(n) => Some(n),
+            IdRef::TooBig => None,
+        }
+    }
+}
+
+/// The id-only reference `v` is, `None` when it is anything else: a bare number, `#n`, a name or
+/// `@` with other text after it. A layer, effect, mask or text animator written this way names the
+/// one with that id or uid and is never read as a place or a name, so a stale id is refused instead
+/// of landing on another item. All digits past `u64` are still this form (`TooBig`): an explicit id
+/// that names nothing is refused, never read as a name or as an omitted reference.
+pub(crate) fn id_ref(v: &Value) -> Option<IdRef> {
+    let digits = v.as_str()?.strip_prefix('@')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(digits.parse().map_or(IdRef::TooBig, IdRef::Id))
+}
+
+/// Resolve a layer reference: `"@n"` (the layer with id `n`, never a place), id (number; else the
+/// 1-based place it spells), `#n` (1-based place from the top), or name. An all-digit string that
+/// names no layer is resolved as the number it spells.
 pub(crate) fn resolve_layer(comp: &Comp, v: &Value) -> Option<LayerId> {
+    if let Some(r) = id_ref(v) {
+        return r.uid().and_then(|id| comp.layer(LayerId(id))).map(|l| l.id);
+    }
     match v {
         Value::Number(n) => {
             let id = n.as_u64()?;
@@ -121,6 +163,21 @@ pub(crate) fn resolve_layer(comp: &Comp, v: &Value) -> Option<LayerId> {
             comp.layers.iter().find(|l| &l.name == s).map(|l| l.id).or_else(|| digits_id(s).and_then(|id| resolve_layer(comp, &Value::from(id))))
         }
         _ => None,
+    }
+}
+
+/// The layers a `layers` array or a single `layer` reference names, for a command that skips
+/// a reference naming no layer. An id-only `"@n"` that names none is refused, so a stale id never
+/// turns into an empty (or shorter) list.
+pub(crate) fn resolve_layers_skipping(comp: &Comp, v: &Value) -> Result<Vec<LayerId>> {
+    let one = |v: &Value| match resolve_layer(comp, v) {
+        Some(l) => Ok(Some(l)),
+        None if id_ref(v).is_some() => Err(EngineError::Other(format!("no layer {v} (an \"@n\" reference must name the id of a layer of the comp)"))),
+        None => Ok(None),
+    };
+    match v {
+        Value::Array(a) => a.iter().filter_map(|v| one(v).transpose()).collect(),
+        v => Ok(one(v)?.into_iter().collect()),
     }
 }
 
@@ -142,18 +199,24 @@ pub(crate) fn layer_p(s: &Session, p: &Value, cmd: &str) -> Result<(ItemId, Laye
 
 /// `layers` param (array) or the selection.
 pub(crate) fn layers_p(s: &Session, p: &Value) -> Result<(ItemId, Vec<LayerId>)> {
+    layers_or(s, p, &s.state.selected_layers)
+}
+
+/// `layers` param (array), else `layer`, else those of `fallback` still in the comp.
+pub(crate) fn layers_or(s: &Session, p: &Value, fallback: &[LayerId]) -> Result<(ItemId, Vec<LayerId>)> {
     let cid = comp_id(s, p)?;
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     // Explicit references that match no layer are an error (agents otherwise get a silent no-op).
-    let resolve =
-        |v: &Value| resolve_layer(comp, v).ok_or_else(|| EngineError::Other(format!("no layer {v} (use a layer id, \"#n\" or a name from comp.info)")));
+    let resolve = |v: &Value| {
+        resolve_layer(comp, v).ok_or_else(|| EngineError::Other(format!("no layer {v} (use a layer id, \"@id\", \"#n\" or a name from comp.info)")))
+    };
     if let Some(Value::Array(a)) = p.get("layers") {
         return Ok((cid, a.iter().map(resolve).collect::<Result<_>>()?));
     }
     if let Some(v) = p.get("layer").filter(|v| !v.is_null()) {
         return Ok((cid, vec![resolve(v)?]));
     }
-    Ok((cid, s.state.selected_layers.iter().copied().filter(|l| comp.layer(*l).is_some()).collect()))
+    Ok((cid, fallback.iter().copied().filter(|l| comp.layer(*l).is_some()).collect()))
 }
 
 /// Whether a layer can be picked by the user (Select All, Ctrl+Up/Down, a Timeline click): not

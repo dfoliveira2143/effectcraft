@@ -37,6 +37,8 @@ pub(crate) fn label_keys(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("keys.label", "select keyframes first"));
     }
     let cid = comp_id(s, p)?;
+    let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
+    let keys = super::prop::editable_keys(comp, &keys);
     let n = s.edit("Keyframe Label", None, |proj, _| {
         let mut n = 0;
         for k in &keys {
@@ -107,7 +109,7 @@ fn audio_to_keys(s: &mut Session, p: &Value) -> Result<Value> {
                 fx.children.push(g.into());
             }
             proj.next_id = next;
-            st.selected_layers = vec![lid];
+            super::layer::set_layers(st, vec![lid]);
             Ok(())
         })?;
         Ok(json!({"layer": nl, "frames": rows.len(), "peak": peak}))
@@ -137,7 +139,7 @@ pub fn parse_camera(text: &str, rate: effectcraft_time::FrameRate, comp_w: f64) 
     let t = text.trim_start();
     if t.starts_with('{') || t.starts_with('[') {
         let v: Value = serde_json::from_str(t).map_err(|e| format!("camera JSON: {e}"))?;
-        let rate = v.get("frameRate").and_then(Value::as_f64).map(effectcraft_time::FrameRate::from_f64).unwrap_or(rate);
+        let rate = v.get("frameRate").and_then(Value::as_f64).map(effectcraft_project::limits::decimal_rate).unwrap_or(rate);
         let frames = v.get("frames").or(Some(&v)).and_then(Value::as_array).ok_or("camera JSON: expected `frames`")?;
         let v3 = |x: Option<&Value>| -> Option<[f64; 3]> {
             let a = x?.as_array()?;

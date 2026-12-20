@@ -5,13 +5,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use effectcraft_color::Label;
-use effectcraft_project::{AlphaMode, Comp, Footage, FootageKind, ItemId, ItemKind, LayerSource, Project, Solid, limits};
+use effectcraft_project::{AlphaMode, CineonSettings, CineonUnits, Comp, Footage, FootageKind, ItemId, ItemKind, LayerSource, Project, Solid, limits};
 use effectcraft_time::{FrameRate, Tick};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, b_p, bad, f_p, has_comp, has_project_selection, str_p};
 use crate::sequence::SequenceOptions;
-use crate::{EngineError, Result, Session, cmd};
+use crate::{EngineError, Result, Session, cmd, query};
 
 fn has_footage_selection(s: &Session) -> std::result::Result<(), String> {
     if selected_footage(s).is_empty() { Err("select footage in the Project panel".into()) } else { Ok(()) }
@@ -30,10 +30,13 @@ fn has_comp_selection(s: &Session) -> std::result::Result<(), String> {
     if s.state.project_selection.iter().any(|i| s.project.comp(*i).is_some()) { Ok(()) } else { Err("select compositions in the Project panel".into()) }
 }
 
+fn is_footage(s: &Session, i: ItemId) -> bool {
+    matches!(s.project.item(i).map(|x| &x.kind), Some(ItemKind::Footage(_)))
+}
+
 /// Selected project items that are footage (or the source of the selected layer).
 fn selected_footage(s: &Session) -> Vec<ItemId> {
-    let mut v: Vec<ItemId> =
-        s.state.project_selection.iter().copied().filter(|i| matches!(s.project.item(*i).map(|x| &x.kind), Some(ItemKind::Footage(_)))).collect();
+    let mut v: Vec<ItemId> = s.state.project_selection.iter().copied().filter(|i| is_footage(s, *i)).collect();
     if v.is_empty()
         && let Some(c) = s.active_comp()
     {
@@ -56,15 +59,50 @@ fn items_p(s: &Session, p: &Value) -> Vec<ItemId> {
     }
 }
 
+/// The items `file.interpretFootage` changes for parameters `p` (with `proxy`, the items whose
+/// proxy `file.interpretProxy` changes): `items`/`item`, else the selection, keeping only
+/// footage (items with a proxy), as the commands skip the rest. The Interpret Footage dialog
+/// shows the first one, so OK writes its settings back to the footage they came from.
+pub fn interpretation_targets(s: &Session, p: &Value, proxy: bool) -> Vec<ItemId> {
+    if proxy {
+        return super::proxy::proxied(s, p);
+    }
+    items_p(s, p).into_iter().filter(|i| is_footage(s, *i)).collect()
+}
+
+/// `project.newFolder {name?, parent?, items?}`. With `items` (ids or names), they move into the
+/// new folder in the same undo step: Project items dropped on the panel's New Folder button, as
+/// in After Effects (#3196). A folder can't end up inside itself.
 fn new_folder(s: &mut Session, p: &Value) -> Result<Value> {
+    let c = "project.newFolder";
     let name = str_p(p, "name").unwrap_or("Untitled Folder").to_string();
     let parent = p.get("parent").and_then(Value::as_u64).map(ItemId).filter(|i| s.project.item(*i).is_some_and(|x| x.is_folder()));
+    let mut items: Vec<ItemId> = vec![];
+    if let Some(v) = p.get("items") {
+        let Value::Array(a) = v else { return Err(bad(c, "`items` must be an array of item ids or names")) };
+        for v in a {
+            let id = super::project_items::item_ref(s, v, c)?;
+            if !items.contains(&id) {
+                items.push(id);
+            }
+        }
+        if let Some(f) = parent
+            && let Some(inside) = items.iter().find(|i| super::project_items::is_within(&s.project, f, **i))
+        {
+            return Err(bad(c, format!("can't move folder {} into a folder inside itself", inside.0)));
+        }
+    }
     let id = s.edit("New Folder", None, |proj, st| {
         let id = proj.add_item(&name, Label::Yellow, parent, ItemKind::Folder);
+        for i in &items {
+            if let Some(it) = proj.item_mut(*i) {
+                it.parent = Some(id);
+            }
+        }
         st.project_selection = vec![id];
         Ok(id)
     })?;
-    Ok(json!({"item": id.0}))
+    if p.get("items").is_some() { Ok(json!({"item": id.0, "moved": items.len()})) } else { Ok(json!({"item": id.0})) }
 }
 
 fn close(s: &mut Session, p: &Value) -> Result<Value> {
@@ -78,13 +116,21 @@ fn close_project(s: &mut Session, _: &Value) -> Result<Value> {
 
 fn save_copy(s: &mut Session, p: &Value) -> Result<Value> {
     let path = str_p(p, "path").ok_or_else(|| bad("file.saveCopy", "missing `path`"))?;
+    s.refuse_export(path)?;
     let json = super::file::file_text(s, path)?;
-    s.services.write_file(path, json.as_bytes()).map_err(|e| EngineError::Other(format!("cannot write {path}: {e}")))?;
+    s.write_output(path, json.as_bytes())?;
     Ok(json!({"path": path, "bytes": json.len()}))
 }
 
+/// `file.checkOutput {path}`: the commands that write to a path never replace footage, a proxy
+/// or the project file; this says beforehand, for callers that write the file themselves.
+fn check_output(s: &mut Session, p: &Value) -> Result<Value> {
+    let path = str_p(p, "path").ok_or_else(|| bad("file.checkOutput", "missing `path`"))?;
+    Ok(s.output_status(path))
+}
+
 fn rate_of(p: &Value) -> FrameRate {
-    f_p(p, "frameRate").map(|f| limits::frame_rate(FrameRate::from_f64(f), FrameRate::FPS_29_97)).unwrap_or(FrameRate::FPS_29_97)
+    f_p(p, "frameRate").map(|f| limits::frame_rate(limits::decimal_rate(f), FrameRate::FPS_29_97)).unwrap_or(FrameRate::FPS_29_97)
 }
 
 fn placeholder_footage(p: &Value) -> Footage {
@@ -239,7 +285,13 @@ fn new_comp_from_selection(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 
-// ---------------------------------------------------------------- dependencies
+// dependencies
+
+/// The items a comp's layers use directly: their sources and the media their Essential Properties
+/// swap in.
+fn layer_items(c: &Comp) -> impl Iterator<Item = ItemId> {
+    c.layers.iter().flat_map(|l| l.source.item().into_iter().chain(effectcraft_project::essential::instance_media(l)))
+}
 
 /// Items used (transitively) by `roots`.
 fn used_items(proj: &Project, roots: &[ItemId]) -> BTreeSet<ItemId> {
@@ -250,7 +302,7 @@ fn used_items(proj: &Project, roots: &[ItemId]) -> BTreeSet<ItemId> {
             continue;
         }
         if let Some(c) = proj.comp(i) {
-            stack.extend(c.layers.iter().filter_map(|l| l.source.item()));
+            stack.extend(layer_items(c));
         }
         // Parent folders stay so the structure is kept.
         if let Some(parent) = proj.item(i).and_then(|x| x.parent) {
@@ -261,7 +313,7 @@ fn used_items(proj: &Project, roots: &[ItemId]) -> BTreeSet<ItemId> {
 }
 
 fn referenced_sources(proj: &Project) -> BTreeSet<ItemId> {
-    proj.comps().flat_map(|(_, c)| c.layers.iter().filter_map(|l| l.source.item())).collect()
+    proj.comps().flat_map(|(_, c)| layer_items(c)).collect()
 }
 
 fn remove_unused(s: &mut Session, _: &Value) -> Result<Value> {
@@ -301,7 +353,7 @@ fn consolidate(s: &mut Session, _: &Value) -> Result<Value> {
         for cid in ids {
             if let Some(c) = proj.comp_mut(cid) {
                 for l in &mut c.layers {
-                    if let LayerSource::Footage { item } = &mut l.source
+                    if let LayerSource::Footage { item } | LayerSource::Model { item } = &mut l.source
                         && let Some(k) = remap.get(item)
                     {
                         *item = *k;
@@ -376,41 +428,6 @@ fn find_missing(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn collect_files(s: &mut Session, p: &Value) -> Result<Value> {
     let folder = str_p(p, "folder").ok_or_else(|| bad("file.collectFiles", "missing `folder`"))?.trim_end_matches('/').to_string();
-    // Collect Files makes its folder (and the footage folder inside it).
-    #[cfg(not(target_arch = "wasm32"))]
-    std::fs::create_dir_all(format!("{folder}/(Footage)")).map_err(|e| EngineError::Other(format!("cannot create {folder}: {e}")))?;
-    let mut proj = (*s.project).clone();
-    let mut copied = 0;
-    let mut errors = vec![];
-    let mut used_names = BTreeSet::new();
-    for it in proj.items.values_mut() {
-        let ItemKind::Footage(f) = &mut it.kind else { continue };
-        if f.path.is_empty() {
-            continue;
-        }
-        let files: Vec<String> = if f.sequence.is_empty() { vec![f.path.clone()] } else { f.sequence.clone() };
-        let mut new_paths = vec![];
-        for src in &files {
-            let mut name = std::path::Path::new(src).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "footage".into());
-            let mut k = 2;
-            while !used_names.insert(name.clone()) {
-                name = format!("{k}_{name}");
-                k += 1;
-            }
-            let dst = format!("{folder}/(Footage)/{name}");
-            match s.services.read_file(src).and_then(|bytes| s.services.write_file(&dst, &bytes)) {
-                Ok(()) => copied += 1,
-                Err(e) => errors.push(format!("{src}: {e}")),
-            }
-            new_paths.push(dst);
-        }
-        if f.sequence.is_empty() {
-            f.path = new_paths.remove(0);
-        } else {
-            f.path = new_paths.first().cloned().unwrap_or_default();
-            f.sequence = new_paths;
-        }
-    }
     let stem = s
         .path
         .as_deref()
@@ -418,18 +435,99 @@ fn collect_files(s: &mut Session, p: &Value) -> Result<Value> {
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "Untitled Project".into());
     let out = format!("{folder}/{stem}.ecproj");
-    s.services.write_file(&out, proj.to_json().as_bytes()).map_err(|e| EngineError::Other(format!("cannot write {out}: {e}")))?;
+    // Where every copy goes, before anything is made: a copy never lands on a file the project
+    // reads (other footage, a proxy, the project file itself), and then nothing is written.
+    let protected = s.protected_files();
+    let mut used_names = BTreeSet::new();
+    // Where each file name's numbering resumes: a name repeated many times is numbered from its
+    // own file name, not by prefixing the previous candidate again.
+    let mut next_k: BTreeMap<String, usize> = BTreeMap::new();
+    let mut plan: Vec<(ItemId, Vec<(String, String)>)> = vec![];
+    for it in s.project.items.values() {
+        let ItemKind::Footage(f) = &it.kind else { continue };
+        if f.path.is_empty() {
+            continue;
+        }
+        let files: Vec<&String> = if f.sequence.is_empty() { vec![&f.path] } else { f.sequence.iter().collect() };
+        let mut pairs = vec![];
+        for src in files {
+            let file = std::path::Path::new(src).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "footage".into());
+            let mut name = file.clone();
+            if !used_names.insert(name.clone()) {
+                let k = next_k.entry(file.clone()).or_insert(2);
+                loop {
+                    name = format!("{k}_{file}");
+                    *k += 1;
+                    if used_names.insert(name.clone()) {
+                        break;
+                    }
+                }
+            }
+            let dst = format!("{folder}/(Footage)/{name}");
+            // A file that is already where its copy goes stays (it is not copied onto itself).
+            if !crate::output_guard::same_file(std::path::Path::new(src), std::path::Path::new(&dst))
+                && let Some(source) = protected.find(std::path::Path::new(&dst))
+            {
+                return Err(EngineError::Other(format!("Nothing was collected. {}", source.refusal(&dst, crate::output_guard::Use::Export))));
+            }
+            pairs.push((src.clone(), dst));
+        }
+        plan.push((it.id, pairs));
+    }
+    if let Some(source) = protected.find(std::path::Path::new(&out)) {
+        return Err(EngineError::Other(format!("Nothing was collected. {}", source.refusal(&out, crate::output_guard::Use::Export))));
+    }
+    // Collect Files makes its folder (and the footage folder inside it).
+    #[cfg(not(target_arch = "wasm32"))]
+    std::fs::create_dir_all(format!("{folder}/(Footage)")).map_err(|e| EngineError::Other(format!("cannot create {folder}: {e}")))?;
+    let mut proj = (*s.project).clone();
+    let mut copied = 0;
+    let mut errors = vec![];
+    for (id, pairs) in plan {
+        let mut new_paths = vec![];
+        for (src, dst) in &pairs {
+            if crate::output_guard::same_file(std::path::Path::new(src), std::path::Path::new(dst)) {
+                copied += 1;
+            } else {
+                match s.services.read_file(src).and_then(|bytes| s.write_output_with(&protected, dst, &bytes).map_err(std::io::Error::other)) {
+                    Ok(()) => copied += 1,
+                    Err(e) => errors.push(format!("{src}: {e}")),
+                }
+            }
+            new_paths.push(dst.clone());
+        }
+        let Some(ItemKind::Footage(f)) = proj.items.get_mut(&id).map(|it| &mut it.kind) else { continue };
+        if f.sequence.is_empty() {
+            f.path = new_paths.pop().unwrap_or_default();
+        } else {
+            f.path = new_paths.first().cloned().unwrap_or_default();
+            f.sequence = new_paths;
+        }
+    }
+    s.write_output_with(&protected, &out, proj.to_json().as_bytes())?;
     s.toast(format!("Collected {copied} file(s) into {folder}"));
     Ok(json!({"project": out, "copied": copied, "errors": errors}))
 }
-
-// ---------------------------------------------------------------- scripts
 
 /// File ▸ Scripts ▸ Run Script File…: `.jsx` / `.js` files run as JavaScript against the After
 /// Effects-style object model ([`Session::script`]); anything else is a command script: a JSON
 /// array or JSON lines of `{"command": id, "params": {…}}` (also accepts the control channel's
 /// `{"method": "engine.execute", "params": {"id", "params"}}`).
 fn run_script(s: &mut Session, p: &Value) -> Result<Value> {
+    // File ▸ Scripts ▸ Recent Script Files ▸ <script> (0 is the most recent).
+    if let Some(i) = p.get("recent") {
+        let i = i.as_u64().ok_or_else(|| bad("file.runScript", format!("`recent` must be an index, not {i}")))?;
+        let script = match s.prefs.recent_scripts.get(usize::try_from(i).unwrap_or(usize::MAX)) {
+            Some(x) => x.clone(),
+            None if s.prefs.recent_scripts.is_empty() => return Err(bad("file.runScript", "no recent script files")),
+            None => return Err(bad("file.runScript", format!("no recent script file #{i}"))),
+        };
+        let q = match script {
+            crate::prefs::RecentScript::Path(path) => json!({"path": path}),
+            crate::prefs::RecentScript::Name(name) => json!({"name": name}),
+        };
+        return run_script(s, &q);
+    }
     // File ▸ Scripts ▸ <installed or sample script>.
     if let Some(name) = str_p(p, "name")
         && p.get("path").is_none()
@@ -446,15 +544,22 @@ fn run_script(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad("file.runScript", JSXBIN));
         }
         let bytes = s.services.read_file(path).map_err(|e| EngineError::Other(format!("cannot read {path}: {e}")))?;
+        let full = s.services.full_path(path);
         let code = String::from_utf8_lossy(&bytes).to_string();
         let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string());
         let out = run_js(s, &code, path, false)?;
-        return report_js(s, &name, out);
+        let result = report_js(s, &name, out)?;
+        if let Some(full) = full {
+            remember_script(s, crate::prefs::RecentScript::Path(full));
+        }
+        return Ok(result);
     }
+    let mut script_path = None;
     let steps: Vec<Value> = match (p.get("steps"), str_p(p, "path")) {
         (Some(Value::Array(a)), _) => a.clone(),
         (_, Some(path)) => {
             let bytes = s.services.read_file(path).map_err(|e| EngineError::Other(format!("cannot read {path}: {e}")))?;
+            script_path = s.services.full_path(path);
             let text = String::from_utf8_lossy(&bytes).to_string();
             match serde_json::from_str::<Value>(&text) {
                 Ok(Value::Array(a)) => a,
@@ -480,14 +585,24 @@ fn run_script(s: &mut Session, p: &Value) -> Result<Value> {
             }
             _ => return Err(bad("file.runScript", format!("step {}: needs `command`", i + 1))),
         };
-        if id == "file.runScript" || id == "script.run" {
+        if super::scripts::RUNS_SCRIPTS.contains(&id.as_str()) {
             return Err(bad("file.runScript", "scripts can't run scripts"));
         }
         let r = if from_file { s.execute_for_script(&id, params) } else { s.execute(&id, params) };
         let r = r.map_err(|e| EngineError::Other(format!("step {} ({id}): {e}", i + 1)))?;
         results.push(r);
     }
+    if let Some(path) = script_path {
+        remember_script(s, crate::prefs::RecentScript::Path(path));
+    }
     Ok(json!({"steps": results.len(), "results": results}))
+}
+
+/// Remember a script that runs for File ▸ Scripts ▸ Recent Script Files.
+pub(super) fn remember_script(s: &mut Session, script: crate::prefs::RecentScript) {
+    s.prefs.push_recent_script(script);
+    s.save_prefs();
+    s.prefs_revision += 1;
 }
 
 /// `.jsx` / `.js` (and `.jsxbin`, rejected) are JavaScript; `.json` / `.jsonl` / other files are
@@ -505,7 +620,7 @@ fn is_jsxbin(name: &str) -> bool {
 }
 
 /// A script error becomes a toast and a command error.
-fn report_js(s: &mut Session, name: &str, out: Value) -> Result<Value> {
+pub(crate) fn report_js(s: &mut Session, name: &str, out: Value) -> Result<Value> {
     if let Some(e) = out.get("error").filter(|e| !e.is_null()) {
         let line = e.get("line").and_then(Value::as_u64).map(|l| format!(" (line {l})")).unwrap_or_default();
         let msg = e.get("message").and_then(Value::as_str).unwrap_or("script error");
@@ -518,6 +633,13 @@ fn report_js(s: &mut Session, name: &str, out: Value) -> Result<Value> {
 /// Run a script's code under its file name (installed / sample scripts, ScriptUI panels).
 pub(crate) fn run_js_named(s: &mut Session, code: &str, name: &str) -> Result<Value> {
     let out = run_js(s, code, name, false)?;
+    report_js(s, name, out)
+}
+
+/// Run the code of the script file at `path` (its `#include`s and `$.fileName` use that path),
+/// reported under its file name `name` (Startup and Shutdown scripts).
+pub(crate) fn run_js_file(s: &mut Session, code: &str, path: &str, name: &str) -> Result<Value> {
+    let out = run_js(s, code, path, false)?;
     report_js(s, name, out)
 }
 
@@ -541,8 +663,6 @@ fn script_run(s: &mut Session, p: &Value) -> Result<Value> {
     run_js(s, &code, &name, super::b_p(p, "console").unwrap_or(false))
 }
 
-// ---------------------------------------------------------------- footage
-
 /// Interpret Footage settings parsed from command parameters (every field optional).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Interpretation {
@@ -561,8 +681,135 @@ pub(crate) struct Interpretation {
     linear: Option<bool>,
     /// Color ▸ Preserve RGB.
     preserve_rgb: Option<bool>,
+    /// Color ▸ Tone Map HDR to SDR (HLG footage).
+    tone_map_hdr: Option<bool>,
     /// Start Timecode.
     start: Option<StartTimecode>,
+    /// Cineon Settings (DPX and Cineon footage).
+    cineon: CineonEdit,
+}
+
+/// Interpret Footage ▸ Cineon Settings parsed from command parameters (every field optional).
+#[derive(Clone, Debug, Default)]
+struct CineonEdit {
+    /// Logarithmic Conversion.
+    log: Option<bool>,
+    units: Option<CineonUnits>,
+    /// The units the Converted Black and White Points are given in (`pointUnits`, else `cineonUnits`,
+    /// else the footage's own Units).
+    point_units: Option<CineonUnits>,
+    converted_black: Option<f64>,
+    converted_white: Option<f64>,
+    /// 10 Bit Black and White Points.
+    black: Option<f64>,
+    white: Option<f64>,
+    gamma: Option<f64>,
+    rolloff: Option<f64>,
+}
+
+impl CineonEdit {
+    fn parse(p: &Value, cmd: &str) -> Result<CineonEdit> {
+        let units = |key: &str| -> Result<Option<CineonUnits>> {
+            match str_p(p, key) {
+                None => Ok(None),
+                Some(u) => CineonUnits::parse(u).map(Some).ok_or_else(|| bad(cmd, format!("{key}: 10bit|8bit|float, not `{u}`"))),
+            }
+        };
+        let num = |key: &str, lo: f64, hi: f64| -> Result<Option<f64>> {
+            match p.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                Some(v) => v
+                    .as_f64()
+                    .filter(|x| x.is_finite() && (lo..=hi).contains(x))
+                    .map(Some)
+                    .ok_or_else(|| bad(cmd, format!("{key}: a number from {lo} to {hi}"))),
+            }
+        };
+        let units_now = units("cineonUnits")?;
+        Ok(CineonEdit {
+            log: b_p(p, "logConversion"),
+            units: units_now,
+            point_units: units("pointUnits")?.or(units_now),
+            // Range-checked once their units are known (`settings_for`).
+            converted_black: num("convertedBlack", f64::MIN, f64::MAX)?,
+            converted_white: num("convertedWhite", f64::MIN, f64::MAX)?,
+            black: num("tenBitBlack", 0.0, 1023.0)?,
+            white: num("tenBitWhite", 0.0, 1023.0)?,
+            gamma: num("currentGamma", 0.1, 10.0)?,
+            rolloff: num("highlightRolloff", 0.0, 100.0)?,
+        })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.log.is_none()
+            && self.units.is_none()
+            && self.converted_black.is_none()
+            && self.converted_white.is_none()
+            && self.black.is_none()
+            && self.white.is_none()
+            && self.gamma.is_none()
+            && self.rolloff.is_none()
+    }
+
+    /// Footage `f`'s Cineon Settings after this edit; `None` when nothing changes them (no Cineon
+    /// parameters, or `f` is not a DPX or Cineon file).
+    fn settings_for(&self, f: &Footage, cmd: &str) -> Result<Option<CineonSettings>> {
+        if self.is_empty() || !f.is_cineon_file() {
+            return Ok(None);
+        }
+        let mut c = f.cineon;
+        let units = self.point_units.unwrap_or(c.units);
+        let point = |v: f64| -> Result<f32> {
+            let ten = units.to_ten_bit(v);
+            let max = units.from_ten_bit(f64::from(CineonSettings::MAX));
+            if (0.0..=f64::from(CineonSettings::MAX)).contains(&ten) {
+                Ok(ten as f32)
+            } else {
+                Err(bad(cmd, format!("converted points: 0 to {max} in {} units", units.label())))
+            }
+        };
+        if let Some(v) = self.converted_black {
+            c.converted_black = point(v)?;
+        }
+        if let Some(v) = self.converted_white {
+            c.converted_white = point(v)?;
+        }
+        if let Some(v) = self.log {
+            c.log_conversion = v;
+        }
+        if let Some(u) = self.units {
+            c.units = u;
+        }
+        if let Some(v) = self.black {
+            c.black = v as f32;
+        }
+        if let Some(v) = self.white {
+            c.white = v as f32;
+        }
+        if let Some(v) = self.gamma {
+            c.gamma = v as f32;
+        }
+        if let Some(v) = self.rolloff {
+            c.rolloff = v as f32;
+        }
+        if c.black >= c.white {
+            return Err(bad(cmd, "the 10 Bit Black Point must be below the 10 Bit White Point"));
+        }
+        Ok(Some(c))
+    }
+}
+
+/// Footage `f`'s Cineon Settings as commands report them (`null` for files they don't apply to).
+fn cineon_json(f: &Footage) -> Value {
+    if !f.is_cineon_file() {
+        return Value::Null;
+    }
+    let c = &f.cineon;
+    json!({
+        "logConversion": c.log_conversion, "units": c.units.id(),
+        "convertedBlack": c.units.from_ten_bit(f64::from(c.converted_black)), "convertedWhite": c.units.from_ten_bit(f64::from(c.converted_white)),
+        "tenBitBlack": c.black, "tenBitWhite": c.white, "currentGamma": c.gamma, "highlightRolloff": c.rolloff,
+    })
 }
 
 /// Interpret Footage ▸ Start Timecode.
@@ -591,13 +838,13 @@ impl StartTimecode {
     }
 
     fn read(t: &str, rate: FrameRate) -> Option<i64> {
-        effectcraft_time::parse_timecode(t, rate, false, 0).ok().filter(|n| (0..=Self::MAX).contains(n))
+        effectcraft_time::parse_timecode_relative(t, rate, false, 0).ok().filter(|n| (0..=Self::MAX).contains(n))
     }
 }
 
 impl Interpretation {
     pub(crate) fn parse(p: &Value, cmd: &str) -> Result<Interpretation> {
-        let mut it = Interpretation { rate: f_p(p, "frameRate").map(FrameRate::from_f64), ..Default::default() };
+        let mut it = Interpretation { rate: f_p(p, "frameRate").map(limits::decimal_rate), ..Default::default() };
         if str_p(p, "frameRate") == Some("file") {
             it.native = true;
         }
@@ -635,12 +882,13 @@ impl Interpretation {
             Some("auto" | "none" | "") => Some(None),
             Some(c) => match effectcraft_project::ColorSpace::parse(c) {
                 Some(cs) => Some(Some(cs)),
-                None => return Err(bad(cmd, format!("colorProfile: srgb|rec709|rec2020|p3|auto, not `{c}`"))),
+                None => return Err(bad(cmd, format!("colorProfile: srgb|rec709|rec2020|p3|acescg|aces2065|rec2100pq|rec2100hlg|auto, not `{c}`"))),
             },
             None => None,
         };
         it.linear = super::b_p(p, "linearLight");
         it.preserve_rgb = super::b_p(p, "preserveRgb");
+        it.tone_map_hdr = super::b_p(p, "toneMapHdr");
         // Start Timecode: Use Source File Timecode (`overrideStart: false`), or Override Start
         // (timecode or a frame number).
         let start_err = || bad(cmd, "startTimecode: timecode (0:00:41:20) or a frame number, 0 to 1e9");
@@ -656,7 +904,21 @@ impl Interpretation {
                 v.as_f64().filter(|x| x.is_finite() && (0.0..=StartTimecode::MAX as f64).contains(x)).map(|x| x.round() as i64).ok_or_else(start_err)?,
             )),
         };
+        it.cineon = CineonEdit::parse(p, cmd)?;
         Ok(it)
+    }
+
+    /// Check the Cineon Settings this interpretation gives each of `footage`: an error names a
+    /// value out of range, or Cineon parameters when none of the footage is DPX or Cineon.
+    pub(crate) fn check<'a>(&self, footage: impl IntoIterator<Item = &'a Footage>, cmd: &str) -> Result<()> {
+        if self.cineon.is_empty() {
+            return Ok(());
+        }
+        let mut any = false;
+        for f in footage {
+            any |= self.cineon.settings_for(f, cmd)?.is_some();
+        }
+        if any { Ok(()) } else { Err(bad(cmd, "Cineon Settings apply to DPX and Cineon footage only")) }
     }
 
     pub(crate) fn apply(&self, f: &mut Footage, guessed: Option<(AlphaMode, [f32; 3])>) {
@@ -710,13 +972,26 @@ impl Interpretation {
             f.fields = x;
         }
         if let Some(c) = self.profile {
-            f.color_profile = c;
+            // The form sends the profile on every OK: only a different one makes it assigned.
+            // (`toneMapHdr`, when given, decides below.)
+            if f.color_profile != c {
+                f.tone_map_hdr = f.tone_map_hdr_with(c);
+                f.color_profile = c;
+                f.color_profile_detected = false;
+            }
         }
         if let Some(v) = self.linear {
             f.linear_light = v;
         }
         if let Some(v) = self.preserve_rgb {
             f.preserve_rgb = v;
+        }
+        if let Some(v) = self.tone_map_hdr {
+            f.tone_map_hdr = v;
+        }
+        // Checked before the edit (`Interpretation::check`).
+        if let Ok(Some(c)) = self.cineon.settings_for(f, "file.interpretFootage") {
+            f.cineon = c;
         }
         // After the frame rate: timecode is read at the footage's rate.
         if let Some(start) = self.start.as_ref().and_then(|t| t.frame(f.frame_rate)) {
@@ -764,6 +1039,11 @@ fn interpret(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("file.interpretFootage", "select footage"));
     }
     let it = Interpretation::parse(p, "file.interpretFootage")?;
+    let footage = items.iter().filter_map(|i| match s.project.item(*i).map(|x| &x.kind) {
+        Some(ItemKind::Footage(f)) => Some(f),
+        _ => None,
+    });
+    it.check(footage, "file.interpretFootage")?;
     let guesses: Vec<Option<(AlphaMode, [f32; 3])>> = items
         .iter()
         .map(|i| match (it.guess, s.project.item(*i).map(|x| &x.kind)) {
@@ -798,8 +1078,8 @@ fn interpret(s: &mut Session, p: &Value) -> Result<Value> {
             Some(ItemKind::Footage(f)) => Some(json!({
                 "item": i.0, "alpha": format!("{:?}", f.alpha), "matteColor": f.premul_color, "invertAlpha": f.invert_alpha,
                 "fields": f.fields.label(), "pixelAspect": f.pixel_aspect, "loop": f.loop_count, "frameRate": f.frame_rate.as_f64(),
-                "linearLight": f.linear_light, "preserveRgb": f.preserve_rgb, "startTimecode": f.timecode(0), "overrideStart": f.start_timecode.is_some(),
-                "frames": f.sequence_frames(),
+                "linearLight": f.linear_light, "preserveRgb": f.preserve_rgb, "toneMapHdr": f.tone_map_hdr, "startTimecode": f.timecode(0), "overrideStart": f.start_timecode.is_some(),
+                "frames": f.sequence_frames(), "cineon": cineon_json(f),
             })),
             _ => None,
         })
@@ -829,7 +1109,14 @@ fn apply_interpretation(s: &mut Session, p: &Value) -> Result<Value> {
                 f.invert_alpha = src.invert_alpha;
                 f.linear_light = src.linear_light;
                 f.preserve_rgb = src.preserve_rgb;
+                f.tone_map_hdr = src.tone_map_hdr;
                 f.color_profile = src.color_profile;
+                // The copy is an assignment, whatever the source's profile was: the target's own
+                // file may carry no such profile, and a reload must not clear what was applied.
+                f.color_profile_detected = false;
+                if f.is_cineon_file() && src.is_cineon_file() {
+                    f.cineon = src.cineon;
+                }
                 if src.native_rate.is_some() {
                     if f.native_rate.is_none() {
                         f.native_rate = Some(f.frame_rate);
@@ -843,39 +1130,209 @@ fn apply_interpretation(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"items": items.len()}))
 }
 
+/// Whether a general probe confirms `f` is not an MPEG stream whose saved
+/// picture timing a failed picture-clock read left unverified. A movie or
+/// audio file with no codec named could still be one, so it does not count.
+fn confirmed_non_mpeg(f: &Footage) -> bool {
+    f.codec != "MPEG-2" && !(matches!(f.kind, FootageKind::Video | FootageKind::Audio) && f.codec.is_empty())
+}
+
 fn replace_footage(s: &mut Session, p: &Value) -> Result<Value> {
+    use super::relink_moved::Candidate;
     let path = str_p(p, "path").ok_or_else(|| bad("file.replaceFootage", "missing `path`"))?.to_string();
     let item = *items_p(s, p).first().ok_or_else(|| bad("file.replaceFootage", "select footage"))?;
     let importer = s.importer.clone().ok_or_else(|| EngineError::Other("media import is not available in this build".into()))?;
-    // A numbered still brings its image sequence, as on import (`sequence: false` for one frame).
-    let opts = SequenceOptions::from_params(p);
+    // Replacing a still keeps it a still; replacing a sequence keeps bringing the new file's run.
+    // `sequence`/`alphabetical` override that (#2073).
+    let existing = s.project.item(item).map(|it| &it.kind);
+    let previous = match existing {
+        Some(ItemKind::Footage(f)) if f.kind == FootageKind::Sequence => (true, true, f.alphabetical),
+        _ => (false, false, false),
+    };
+    // Only `sequence` decides whether the item keeps its kind; `alphabetical` is a sequence
+    // modifier, not a request to make one.
+    let inherited = b_p(p, "sequence").is_none();
+    let mut opts = SequenceOptions::from_params(p);
+    if inherited {
+        (opts.sequence, opts.folders) = (previous.0, previous.1);
+        if previous.0 && b_p(p, "alphabetical").is_none() {
+            opts.alphabetical = previous.2;
+        }
+    }
     let src = crate::sequence::source_of(s.services.as_ref(), &path, opts);
-    let f = crate::sequence::probe(importer.as_ref(), &src, s.sequence_rate()).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    // Companion checks may take long enough for the selected file to
+    // change. Metadata is only valid for the version we probed.
+    let services = s.selected_services();
+    // An agent request may select only footage both its own and the project's
+    // policy allow, every sequence frame included, and every frame must still
+    // be a regular file: one that became a directory while companions were
+    // probed is not a frame the sequence can read. Name no path in the error.
+    let frames_selectable = || {
+        let frames: Vec<&str> = match &src {
+            crate::sequence::Source::File(file) => vec![file.as_str()],
+            crate::sequence::Source::Sequence { files, .. } => files.iter().map(String::as_str).collect(),
+        };
+        !frames.is_empty() && frames.iter().all(|p| super::relink_moved::regular_file(services.as_ref(), p))
+    };
+    if s.agent_footage.is_some() && !frames_selectable() {
+        return Err(bad("file.replaceFootage", "selected footage is outside the project folders"));
+    }
+    // Replace also locates moved media. Existing MPEG-2 edits address the source on their saved clock.
+    let origin = match (&src, existing) {
+        (crate::sequence::Source::File(_), Some(ItemKind::Footage(old)))
+            if old.codec == "MPEG-2" || (old.kind == FootageKind::Video && old.codec.is_empty()) =>
+        {
+            Some(old.mpeg_picture_clock)
+        }
+        _ => None,
+    };
+    // An agent's request decodes only the handle its policy opened, so a target
+    // swapped after the folder check is never read. Every first probe records
+    // the version it read, and the edit is refused if that file changes.
+    let scoped = s.agent_footage.is_some();
+    let first = src.path();
+    let (svc, imp) = (services.as_ref(), importer.as_ref());
+    // The stream-only picture-clock probe has no stream for a still. An
+    // explicit replacement may change the media type, so a failed picture
+    // read falls back to the checked general probe only when that probe
+    // confirms a non-MPEG file (a PNG still, say). A general probe that
+    // finds MPEG-2 on indexed timing proves nothing about the saved clock:
+    // the failed read may be transient, so the edit is refused rather than
+    // switched to indexed timing. A picture probe that succeeds without
+    // the clock is the proven mismatch an explicit replacement may accept.
+    // A person's replacement first tries the handle probe whose semantics
+    // match, so the metadata comes from the same input whose version is
+    // recorded: the picture probe for a picture-eligible file, the indexed
+    // probe for a legacy MPEG-2 edit. The pathname probe remains where no
+    // handle probe describes the file identically (WAV markers and model
+    // side files, movie-header corrections after a proven mismatch, an
+    // importer without handle probes); the version recorded before it and
+    // rechecked below still refuse a file that changed and stayed changed.
+    let extension = std::path::Path::new(first).extension().and_then(std::ffi::OsStr::to_str).unwrap_or_default();
+    let wav = extension.eq_ignore_ascii_case("wav");
+    let pathname_only = wav || ["gltf", "glb", "obj", "stl", "fbx"].iter().any(|e| extension.eq_ignore_ascii_case(e));
+    let (selected, picture_checked) = if scoped {
+        match origin {
+            // A legacy indexed edit keeps indexed timing.
+            Some(false) => (Candidate::probe(svc, imp, first, false).map_err(|e| e.why), false),
+            // Use picture timing if proved. A proven mismatch takes the
+            // indexed handle probe instead, whether or not the edit had a
+            // saved clock: the picture probe reads the stream alone, so only
+            // the indexed probe applies a movie's rotation, rate and edit
+            // list (and a WAV's cue markers). That probe must read the same
+            // version whose clock we just checked.
+            None | Some(true) => match Candidate::probe(svc, imp, first, true) {
+                Ok(candidate) if candidate.footage.mpeg_picture_clock => (Ok(candidate), true),
+                Ok(mismatch) => match Candidate::probe(svc, imp, first, false) {
+                    Ok(candidate) if candidate.same_version(&mismatch) => (Ok(candidate), false),
+                    Ok(_) => (Err("footage changed during replacement; try again".into()), false),
+                    Err(e) => (Err(e.why), false),
+                },
+                Err(why) => match Candidate::probe(svc, imp, first, false) {
+                    Ok(candidate) if confirmed_non_mpeg(&candidate.footage) => (Ok(candidate), false),
+                    Ok(_) => (Err(format!("cannot verify MPEG picture timing: {}", why.why)), false),
+                    Err(e) => (Err(e.why), false),
+                },
+            },
+        }
+    } else {
+        let handle = match origin {
+            Some(false) if !pathname_only => Candidate::probe(svc, imp, first, false).ok().map(|c| (c, false)),
+            Some(false) => None,
+            _ => Candidate::probe(svc, imp, first, true).ok().filter(|c| c.footage.mpeg_picture_clock).map(|c| (c, true)),
+        };
+        match handle {
+            Some((candidate, checked)) => (Ok(candidate), checked),
+            None => match origin {
+                Some(clock) => {
+                    let replaced = match existing {
+                        Some(ItemKind::Footage(old)) => old.path.as_str(),
+                        _ => first,
+                    };
+                    (Candidate::measure(svc, imp, first, false, |p| imp.probe_replacing(p, clock, replaced)).map_err(|e| e.why), false)
+                }
+                None => (Candidate::measure(svc, imp, first, false, |p| imp.probe(p)).map_err(|e| e.why), false),
+            },
+        }
+    };
+    let mut selected = selected.map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    let mut f = crate::sequence::as_source(importer.as_ref(), &src, s.sequence_rate(), selected.footage.clone());
+    // A single-file source comes back as a still; an inherited sequence kind keeps it a
+    // one-frame sequence, so a later default replacement still brings numbered runs (#2073).
+    if inherited && previous.0 && matches!(src, crate::sequence::Source::File(_)) && f.kind == FootageKind::Still {
+        f.kind = FootageKind::Sequence;
+        f.sequence = vec![f.path.clone()];
+        f.alphabetical = opts.alphabetical;
+        f.frame_rate = s.sequence_rate();
+        f.native_rate = None;
+        f.sync_sequence_duration();
+    }
+    // The general importer also handles stills, models and documents.
+    // For a picture clock, publish only metadata read from a versioned stream.
+    if f.mpeg_picture_clock && !picture_checked {
+        let candidate =
+            Candidate::probe(svc, imp, first, true).map_err(|e| bad("file.replaceFootage", format!("cannot verify MPEG picture timing: {}", e.why)))?;
+        // The stream must also be the file the first probe measured.
+        if !candidate.footage.mpeg_picture_clock || !selected.same_version(&candidate) {
+            return Err(bad("file.replaceFootage", "footage changed during replacement; try again"));
+        }
+        f = candidate.footage.clone();
+        selected = candidate;
+    }
+    s.check_selected_playback(&f)?;
     let name = src.name();
     // Replacing a missing file relinks the other missing files that moved with it (as After Effects
     // does when you locate one).
-    let moved = match s.project.item(item).map(|it| &it.kind) {
+    let moved = match existing {
         Some(ItemKind::Footage(previous)) if previous.missing || !s.stored_paths.exists(s.services.as_ref(), &previous.path) => {
             super::relink_moved::moved_with(s, item, &previous.path, &path)
         }
         _ => vec![],
     };
-    let relinked: Vec<u64> = moved.iter().map(|(id, _)| id.0).collect();
-    for nf in std::iter::once(&f).chain(moved.iter().map(|(_, nf)| nf)) {
+    // The picture-clock requirement above is separate: any selection that
+    // changed or disappeared while companions were probed is refused.
+    // The version covers only the first frame; recheck every selected frame.
+    if !selected.recheck(services.as_ref()).unwrap_or(false) || (scoped && !frames_selectable()) {
+        return Err(bad("file.replaceFootage", "footage changed or could not be verified during replacement; try again"));
+    }
+    // The project's playback limits can change while companions are probed
+    // too: recheck the final footage, not just the selection as first seen.
+    // A permitted missing sequence frame still plays as a placeholder; a
+    // refused one is what `check_selected_playback` reports.
+    s.check_selected_playback(&f)?;
+    let relinked: Vec<u64> = moved.iter().map(|(id, _, _)| id.0).collect();
+    for nf in std::iter::once(&f).chain(moved.iter().map(|(_, nf, _)| nf)) {
         s.stored_paths.allow(nf);
     }
+    // The deferred candidates this replacement commits: the selection when
+    // its picture-clock probe verified it (including the late verification
+    // above, which replaces `selected` with that probe's candidate), and
+    // each moved companion its own probe verified. Reported only after the
+    // edit succeeds; a refused replacement commits nothing.
+    let committed: Vec<Option<super::relink_moved::CommittedCandidate>> =
+        std::iter::once(selected.committed_candidate()).chain(moved.iter().map(|(_, _, committed)| committed.clone())).collect();
+    let replaced: Vec<effectcraft_project::Footage> = std::iter::once(f.clone()).chain(moved.iter().map(|(_, nf, _)| nf.clone())).collect();
+    // Model footage uses the 3D source path, even in projects saved with the old Footage link.
+    let replacing_model = f.kind == FootageKind::Model && matches!(existing, Some(ItemKind::Footage(previous)) if previous.kind == FootageKind::Model);
     s.edit("Replace Footage", None, |proj, _| {
         let it = proj.item_mut(item).ok_or_else(|| bad("file.replaceFootage", "no such item"))?;
         it.name = name;
         it.kind = ItemKind::Footage(f);
-        retarget_layers(proj, item, |_| LayerSource::Footage { item });
-        for (id, nf) in moved {
+        retarget_layers(proj, item, |_| if replacing_model { LayerSource::Model { item } } else { LayerSource::Footage { item } });
+        for (id, nf, _) in moved {
             if let Some(it) = proj.item_mut(id) {
                 it.kind = ItemKind::Footage(nf);
             }
         }
         Ok(())
     })?;
+    super::relink_moved::notify_committed(Some(importer.as_ref()), committed);
+    // Identical metadata adds no revision, so forget decoded frames and purge
+    // explicitly or the viewer keeps showing the previous revision's pixels.
+    for footage in &replaced {
+        s.forget_decoded(footage);
+    }
+    s.events.push(crate::Event::PurgeCaches);
     if relinked.is_empty() {
         return Ok(Value::Null);
     }
@@ -956,10 +1413,24 @@ fn reveal_in_finder(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!("project.newFolder", "New Folder", ["File", "New"], Some("Cmd+Alt+Shift+N"), "{name?, parent?}", always, new_folder),
+        cmd!(
+            "project.newFolder",
+            "New Folder",
+            ["File", "New"],
+            Some("Cmd+Alt+Shift+N"),
+            "{name?, parent?, items?: [id|name] (moved into it)}",
+            always,
+            new_folder
+        ),
         cmd!("file.close", "Close", ["File"], Some("Cmd+W"), "{comp?}", has_comp, close),
         cmd!("file.closeProject", "Close Project", ["File"], None, "{}", always, close_project),
         cmd!("file.saveCopy", "Save a Copy...", ["File", "Save As"], None, "{path}", always, save_copy),
+        query!(
+            "file.checkOutput",
+            "Check Output File",
+            "{path} → {path, blocked, source?: footage|proxy|project, reason?}: whether an export may be written to path (it may not replace a file the project reads)",
+            check_output
+        ),
         cmd!("file.importMultiple", "Multiple Files...", ["File", "Import"], Some("Cmd+Alt+I"), "{paths: [string]}", always, |s, p| s
             .execute("file.import", p.clone())),
         cmd!(
@@ -999,7 +1470,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Check Footage",
             [],
             None,
-            "{items?: [id], wait?} — look for every footage file (in the background unless `wait`) and flag missing items",
+            "{items?: [id], wait?} — look for every footage file (in the background unless `wait`), flag missing items and probe those saved without metadata; `errors` lists files that are there but can't be read, `unverified` sources the check could not verify or repair",
             has_items,
             crate::footage_check::command
         ),
@@ -1017,7 +1488,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Run Script File...",
             ["File", "Scripts"],
             None,
-            "{path (.jsx/.js JavaScript, or a .jsonl/.json command script) | name (an installed or sample script, see file.scripts.list) | steps: [{command, params}]}",
+            "{path (.jsx/.js JavaScript, or a .jsonl/.json command script) | name (an installed or sample script, see file.scripts.list) | recent: index (File ▸ Scripts ▸ Recent Script Files, 0 = the most recent) | steps: [{command, params}]}",
             always,
             run_script
         ),
@@ -1035,7 +1506,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Main...",
             ["File", "Interpret Footage"],
             Some("Cmd+Alt+G"),
-            "{items?, frameRate?: fps|\"file\", alpha?: straight|premultiplied|ignore|guess, guessAlpha?, matteColor?, invertAlpha?, loop?, pixelAspect?, fields?: off|upper|lower, colorProfile?: srgb|rec709|rec2020|p3|auto, linearLight?, preserveRgb? (the file's values unconverted), overrideStart?: bool (false: Use Source File Timecode), startTimecode?: timecode|frame (Override Start)}",
+            "{items?|item?, frameRate?: fps|\"file\", alpha?: straight|premultiplied|ignore|guess, guessAlpha?, matteColor?|premulColor?, invertAlpha?, loop?, pixelAspect?, fields?: off|upper|lower, colorProfile?: srgb|rec709|rec2020|p3|acescg|aces2065|rec2100pq|rec2100hlg|auto, linearLight?, preserveRgb? (the file's values unconverted), toneMapHdr? (Tone Map HDR to SDR: Rec. 2100 HLG footage shown as on an SDR display, unless the working space or, with one, the output space is HDR; on for HLG imports, and when colorProfile moves other footage to rec2100hlg), overrideStart?: bool (false: Use Source File Timecode), startTimecode?: timecode|frame (Override Start), logConversion? (Cineon Settings of DPX and Cineon files), cineonUnits?: 10bit|8bit|float, convertedBlack?, convertedWhite?, pointUnits?: 10bit|8bit|float (the units of convertedBlack and convertedWhite; default cineonUnits, else the footage's Units), tenBitBlack?, tenBitWhite? (0..1023), currentGamma? (0.1..10), highlightRolloff? (0..100)}",
             has_footage_selection,
             interpret
         ),
@@ -1053,7 +1524,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Apply Interpretation",
             ["File", "Interpret Footage"],
             Some("Cmd+Alt+V"),
-            "{items?}",
+            "{items?|item?}",
             has_interpretation,
             apply_interpretation
         ),
@@ -1062,7 +1533,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "File...",
             ["File", "Replace Footage"],
             Some("Cmd+H"),
-            "{path, item?, sequence?: bool (default true: a numbered still brings its image sequence), alphabetical?: bool}",
+            "{path, item?, sequence?: bool (a numbered still brings its image sequence; default: the item keeps its kind, so a still stays a still and a sequence stays a sequence), alphabetical?: bool}",
             has_footage_selection,
             replace_footage
         ),
@@ -1084,7 +1555,236 @@ pub fn specs() -> Vec<CommandSpec> {
             has_footage_selection,
             replace_with_solid
         ),
-        cmd!("file.reloadFootage", "Reload Footage", ["File"], Some("Cmd+Alt+L"), "{items?}", has_footage_selection, reload),
+        cmd!("file.reloadFootage", "Reload Footage", ["File"], Some("Cmd+Alt+L"), "{items?|item?}", has_footage_selection, reload),
         cmd!("file.revealInFinder", "Reveal in Finder", ["File"], None, "{item?}", has_footage_selection, reveal_in_finder),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    /// Only the selected file is inside the agent's folders.
+    struct SelectedOnly(String);
+    impl crate::Services for SelectedOnly {
+        fn read_file(&self, _: &str) -> std::io::Result<Vec<u8>> {
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        }
+        fn write_file(&self, _: &str, _: &[u8]) -> std::io::Result<()> {
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        }
+        fn exists(&self, path: &str) -> bool {
+            self.0 == path && crate::FsServices.exists(path)
+        }
+        fn open_picture_file(&self, path: &str) -> std::io::Result<std::fs::File> {
+            if self.0 != path {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            crate::FsServices.open_picture_file(path)
+        }
+        fn stamp(&self, path: &str) -> Option<(u64, u128)> {
+            if self.0 == path { crate::FsServices.stamp(path) } else { None }
+        }
+    }
+
+    /// An indexed-only MPEG: the picture probe reads it and proves no picture clock, the
+    /// indexed probe measures it. With `swap`, another file takes its place during the
+    /// picture probe, so the mismatch describes a file that is no longer there.
+    struct IndexedMpeg {
+        swap: bool,
+    }
+    impl IndexedMpeg {
+        fn footage(path: &str) -> Footage {
+            Footage {
+                path: path.into(),
+                kind: FootageKind::Video,
+                width: 16,
+                height: 16,
+                has_video: true,
+                codec: "MPEG-2".into(),
+                frame_rate: FrameRate::FPS_25,
+                duration: Tick::from_seconds_f64(2.0),
+                ..Default::default()
+            }
+        }
+    }
+    impl crate::Importer for IndexedMpeg {
+        fn probe(&self, path: &str) -> std::result::Result<Footage, String> {
+            Ok(Self::footage(path))
+        }
+        fn probe_picture_clock(&self, path: &str, _input: crate::PictureInput) -> std::result::Result<Footage, String> {
+            if self.swap {
+                std::fs::write(path, b"another MPEG, longer than the first").unwrap();
+            }
+            Ok(Self::footage(path))
+        }
+        fn probe_relink(&self, path: &str, _input: crate::PictureInput) -> std::result::Result<Footage, String> {
+            Ok(Self::footage(path))
+        }
+    }
+
+    #[test]
+    fn indexed_metadata_is_accepted_only_for_the_file_whose_clock_mismatch_was_proven() {
+        for swap in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let selected = dir.path().join("clip.mpg");
+            std::fs::write(&selected, b"indexed").unwrap();
+            let selected = selected.to_string_lossy().into_owned();
+            let mut s = Session { importer: Some(Arc::new(IndexedMpeg { swap })), ..Default::default() };
+            let still = Footage { path: "plate.png".into(), kind: FootageKind::Still, width: 16, height: 16, has_video: true, ..Default::default() };
+            let item = Arc::make_mut(&mut s.project).add_item("plate", Label::None, None, ItemKind::Footage(still.clone()));
+            let allowed = selected.clone();
+            s.agent_footage = Some(crate::FootageWrap { source: Arc::new(|f| f), recovery: Arc::new(move |_| Arc::new(SelectedOnly(allowed.clone()))) });
+            let result = s.execute("file.replaceFootage", json!({"item": item.0, "path": selected}));
+            let kept = match &s.project.item(item).unwrap().kind {
+                ItemKind::Footage(f) => f.clone(),
+                k => panic!("{k:?}"),
+            };
+            if swap {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("changed during replacement"), "{error}");
+                assert_eq!(kept, still, "the replacement was saved on the first file's clock check");
+            } else {
+                result.unwrap();
+                assert_eq!((kept.path.as_str(), kept.codec.as_str(), kept.mpeg_picture_clock), (selected.as_str(), "MPEG-2", false));
+            }
+        }
+    }
+
+    /// A movie that cannot keep the picture clock. Only the indexed handle probe applies the
+    /// movie header (rate here), as the real one does; the picture probe reads the stream alone.
+    struct HeaderMovie;
+    impl crate::Importer for HeaderMovie {
+        fn probe(&self, path: &str) -> std::result::Result<Footage, String> {
+            Ok(Footage { frame_rate: FrameRate::FPS_30, ..IndexedMpeg::footage(path) })
+        }
+        fn probe_picture_clock(&self, path: &str, _input: crate::PictureInput) -> std::result::Result<Footage, String> {
+            Ok(IndexedMpeg::footage(path))
+        }
+        fn probe_relink(&self, path: &str, _input: crate::PictureInput) -> std::result::Result<Footage, String> {
+            Ok(Footage { frame_rate: FrameRate::FPS_30, ..IndexedMpeg::footage(path) })
+        }
+    }
+
+    #[test]
+    fn a_proven_clock_mismatch_on_a_picture_edit_takes_the_movie_header_corrections() {
+        let dir = tempfile::tempdir().unwrap();
+        let selected = dir.path().join("phone.mov");
+        std::fs::write(&selected, b"movie").unwrap();
+        let selected = selected.to_string_lossy().into_owned();
+        let mut s = Session { importer: Some(Arc::new(HeaderMovie)), ..Default::default() };
+        let saved = Footage { mpeg_picture_clock: true, ..IndexedMpeg::footage("old.mpg") };
+        let item = Arc::make_mut(&mut s.project).add_item("clip", Label::None, None, ItemKind::Footage(saved));
+        let allowed = selected.clone();
+        s.agent_footage = Some(crate::FootageWrap { source: Arc::new(|f| f), recovery: Arc::new(move |_| Arc::new(SelectedOnly(allowed.clone()))) });
+        s.execute("file.replaceFootage", json!({"item": item.0, "path": selected})).unwrap();
+        let ItemKind::Footage(kept) = &s.project.item(item).unwrap().kind else { panic!("footage") };
+        assert_eq!((kept.path.as_str(), kept.mpeg_picture_clock), (selected.as_str(), false));
+        assert_eq!(kept.frame_rate, FrameRate::FPS_30, "the picture probe's header-less metadata was saved");
+    }
+
+    /// A memory table like the browser's, and an importer recording the
+    /// committed candidates it is told of (see `relink_moved`'s tests).
+    struct Table(std::collections::HashMap<String, (Arc<[u8]>, u64)>);
+    impl crate::Services for Table {
+        fn read_file(&self, path: &str) -> std::io::Result<Vec<u8>> {
+            self.0.get(path).map(|(data, _)| data.to_vec()).ok_or_else(|| std::io::ErrorKind::NotFound.into())
+        }
+        fn write_file(&self, _: &str, _: &[u8]) -> std::io::Result<()> {
+            Err(std::io::ErrorKind::Unsupported.into())
+        }
+        fn exists(&self, path: &str) -> bool {
+            self.0.contains_key(path)
+        }
+        fn picture_input(&self, path: &str) -> std::io::Result<crate::PictureInput> {
+            self.0
+                .get(path)
+                .map(|(data, version)| crate::PictureInput::Bytes { data: data.clone(), version: *version })
+                .ok_or_else(|| std::io::ErrorKind::NotFound.into())
+        }
+        fn stamp(&self, path: &str) -> Option<(u64, u128)> {
+            self.0.get(path).map(|(data, version)| (data.len() as u64, u128::from(*version)))
+        }
+    }
+
+    struct Recording {
+        picture: bool,
+        committed: Arc<std::sync::Mutex<Vec<(String, u64)>>>,
+    }
+    impl Recording {
+        fn footage(&self, path: &str, picture: bool) -> Footage {
+            Footage {
+                path: path.into(),
+                kind: FootageKind::Video,
+                width: 16,
+                height: 16,
+                has_video: true,
+                codec: "MPEG-2".into(),
+                frame_rate: FrameRate::FPS_25,
+                duration: Tick::from_seconds_f64(2.0),
+                mpeg_picture_clock: picture,
+                ..Default::default()
+            }
+        }
+    }
+    impl crate::Importer for Recording {
+        fn probe(&self, path: &str) -> std::result::Result<Footage, String> {
+            Ok(self.footage(path, false))
+        }
+        fn probe_picture_clock(&self, path: &str, _: crate::PictureInput) -> std::result::Result<Footage, String> {
+            Ok(self.footage(path, self.picture))
+        }
+        fn probe_relink(&self, path: &str, _: crate::PictureInput) -> std::result::Result<Footage, String> {
+            Ok(self.footage(path, false))
+        }
+        fn candidate_committed(&self, path: &str, version: u64) {
+            self.committed.lock().unwrap().push((path.to_string(), version));
+        }
+    }
+
+    /// Replace Footage reports the picture-verified revisions it commits —
+    /// the selection's and a moved companion's — after its edit. An indexed
+    /// replacement verified no picture candidate and reports nothing.
+    #[test]
+    fn replace_reports_the_picture_candidates_it_commits() {
+        for picture in [true, false] {
+            let committed = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut s = Session { importer: Some(Arc::new(Recording { picture, committed: committed.clone() })), ..Default::default() };
+            s.services = Arc::new(Table(
+                [("/new/shots/a.ts", 7), ("/new/shots/b.ts", 9)]
+                    .into_iter()
+                    .map(|(path, version)| (path.to_string(), (Arc::from(&b"media"[..]), version)))
+                    .collect(),
+            ));
+            let missing = |path: &str| Footage {
+                path: path.into(),
+                kind: FootageKind::Video,
+                width: 16,
+                height: 16,
+                has_video: true,
+                codec: "MPEG-2".into(),
+                mpeg_picture_clock: true,
+                missing: true,
+                ..Default::default()
+            };
+            let a = Arc::make_mut(&mut s.project).add_item("a", Label::None, None, ItemKind::Footage(missing("/old/shots/a.ts")));
+            let b = Arc::make_mut(&mut s.project).add_item("b", Label::None, None, ItemKind::Footage(missing("/old/shots/b.ts")));
+            s.execute("file.replaceFootage", json!({"item": a.0, "path": "/new/shots/a.ts"})).unwrap();
+            let mut reported = committed.lock().unwrap().clone();
+            reported.sort();
+            if picture {
+                assert_eq!(reported, [("/new/shots/a.ts".to_string(), 7), ("/new/shots/b.ts".to_string(), 9)]);
+                assert!(matches!(&s.project.item(b).unwrap().kind, ItemKind::Footage(f) if f.path == "/new/shots/b.ts" && !f.missing));
+            } else {
+                // The selection is indexed now and the companion's copy does
+                // not keep its saved picture clock, so it does not relink:
+                // no candidate was verified, and none is reported.
+                assert!(matches!(&s.project.item(a).unwrap().kind, ItemKind::Footage(f) if !f.mpeg_picture_clock));
+                assert!(matches!(&s.project.item(b).unwrap().kind, ItemKind::Footage(f) if f.path == "/old/shots/b.ts" && f.missing));
+                assert!(reported.is_empty(), "{reported:?}");
+            }
+        }
+    }
 }

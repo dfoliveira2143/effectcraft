@@ -9,8 +9,9 @@ use serde_json::{Value, json};
 use super::{CommandSpec, always, bad, str_p};
 use crate::{EngineError, Result, Session};
 
-/// Commands that can't run inside a batch (they replace the project or nest batches).
-const NOT_IN_BATCH: &[&str] = &["engine.batch", "file.runScript", "script.run"];
+/// Commands that can't run inside a batch (they nest batches), besides the commands that run
+/// scripts ([`super::scripts::RUNS_SCRIPTS`]).
+const NOT_IN_BATCH: &[&str] = &["engine.batch"];
 
 /// Resolve a `$N` / `$N.key.0.key` reference against the results so far.
 fn reference(s: &str, results: &[Value]) -> Option<Result<Value>> {
@@ -67,6 +68,13 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     let label = str_p(p, "label").unwrap_or("Batch").to_string();
     let atomic = p.get("atomic").and_then(Value::as_bool).unwrap_or(true);
     let (project, history, state) = (s.project.clone(), s.history.clone(), s.state.clone());
+    let (saved, saved_generation) = (s.saved_project.clone(), s.saved_baseline_generation);
+    // The state `fold` looks for in the undo stack: the one before the batch's first undo step. A
+    // step that replaces the project without an undo step (a plug-in load upgrading the project's
+    // plug-in instances) moves it along.
+    let mut snap = project.clone();
+    let undo_top = |s: &Session| (s.history.undo.len(), s.history.undo.last().map(|(_, p)| Arc::as_ptr(p)));
+    let top_before = undo_top(s);
     // Rolled-back steps may have queued events (an `OpenComp`, a Toast) for the state that is
     // about to be dropped: the UI must not act on them.
     let event_mark = s.events.len();
@@ -78,14 +86,19 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
                 .or_else(|| step.get("id"))
                 .and_then(Value::as_str)
                 .ok_or_else(|| bad("engine.batch", "each step needs `command` (a command id)"))?;
-            if NOT_IN_BATCH.contains(&id) {
+            if NOT_IN_BATCH.contains(&id) || super::scripts::RUNS_SCRIPTS.contains(&id) {
                 return Err(bad("engine.batch", format!("`{id}` can't run inside a batch")));
             }
             let params = substitute(step.get("params").unwrap_or(&json!({})), results)?;
             s.execute_checked(id, params)
         };
         match run(s, &results) {
-            Ok(r) => results.push(r),
+            Ok(r) => {
+                results.push(r);
+                if undo_top(s) == top_before {
+                    snap = s.project.clone();
+                }
+            }
             Err(e) => {
                 let id = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str).unwrap_or("?");
                 let note = if atomic {
@@ -98,23 +111,29 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
                     // failed batch did not advance it, so its value stays exactly as it was.
                     let edited = crate::commands::text_edit::active_editor_snapshot(s);
                     let interim_revision = s.ime_revision;
+                    // Undo in-memory adaptations of the saved snapshot. A save inside the
+                    // batch wrote to disk, so its baseline still applies after rollback.
+                    if s.saved_baseline_generation == saved_generation {
+                        s.saved_project = saved;
+                    }
                     s.project = project;
                     s.history = history;
                     s.state = state;
                     s.events.truncate(event_mark);
                     s.sanitize_after_replacement(edited.as_ref());
                     s.ime_revision = s.ime_revision.max(interim_revision);
+                    s.plugin_instances_stale();
                     s.bump();
                     "; the batch was rolled back (nothing changed)".to_string()
                 } else {
-                    fold(s, &project, &label);
+                    fold(s, &snap, &label);
                     format!("; steps 1–{i} were applied")
                 };
                 return Err(EngineError::Other(format!("step {} ({id}): {e}{note}", i + 1)));
             }
         }
     }
-    fold(s, &project, &label);
+    fold(s, &snap, &label);
     Ok(json!({"steps": results.len(), "results": results}))
 }
 

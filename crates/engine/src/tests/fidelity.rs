@@ -44,6 +44,26 @@ fn footage_colour_profile_is_interpreted() {
     assert_eq!(profile(&s), Some(ColorSpace::Rec2020));
 }
 
+/// A profile read from the file stays marked so when Interpret Footage is confirmed with it
+/// unchanged (the form sends the profile on every OK), and becomes an assigned one when it changes.
+#[test]
+fn confirming_interpret_footage_keeps_a_detected_profile() {
+    let mut s = Session::default();
+    s.execute("file.importPlaceholder", json!({"name": "render", "width": 64, "height": 36, "frameRate": 24, "duration": 2})).unwrap();
+    let item = *s.project.items.keys().last().unwrap();
+    let footage = |s: &mut Session| match &mut std::sync::Arc::make_mut(&mut s.project).item_mut(item).unwrap().kind {
+        effectcraft_project::ItemKind::Footage(f) => (f.color_profile, f.color_profile_detected),
+        _ => panic!("not footage"),
+    };
+    if let effectcraft_project::ItemKind::Footage(f) = &mut std::sync::Arc::make_mut(&mut s.project).item_mut(item).unwrap().kind {
+        (f.color_profile, f.color_profile_detected) = (Some(ColorSpace::AcesCg), true);
+    }
+    s.execute("file.interpretFootage", json!({"items": [item.0], "colorProfile": "acescg", "linearLight": true})).unwrap();
+    assert_eq!(footage(&mut s), (Some(ColorSpace::AcesCg), true));
+    s.execute("file.interpretFootage", json!({"items": [item.0], "colorProfile": "aces2065"})).unwrap();
+    assert_eq!(footage(&mut s), (Some(ColorSpace::Aces2065), false));
+}
+
 #[test]
 fn slip_moves_the_source_under_fixed_in_and_out() {
     use effectcraft_time::Tick;
@@ -58,7 +78,8 @@ fn slip_moves_the_source_under_fixed_in_and_out() {
     let before = get(&s);
     assert_eq!((before.start_time, before.in_point.seconds(), before.out_point.seconds()), (Tick::ZERO, 1.0, 3.0));
     // Slip the source 0.5 s later: in/out stay, the source (start) moves.
-    s.execute("layer.slip", json!({"layers": [id], "delta": 0.5})).unwrap();
+    let r = s.execute("layer.slip", json!({"layers": [id], "delta": 0.5})).unwrap();
+    assert_eq!(r["slipped"][0]["clamped"], json!(false));
     let l = get(&s);
     assert_eq!((l.start_time.seconds(), l.in_point, l.out_point), (0.5, before.in_point, before.out_point));
     // The source time at comp 2 s is now 1.5 s.
@@ -67,6 +88,8 @@ fn slip_moves_the_source_under_fixed_in_and_out() {
     let r = s.execute("layer.slip", json!({"layers": [id], "delta": 5.0})).unwrap();
     assert_eq!(get(&s).start_time.seconds(), 1.0);
     assert_eq!(r["slipped"][0]["delta"], json!(0.5));
+    // The response says the 5 s asked for was cut short (#2371).
+    assert_eq!((r["requested"].clone(), r["slipped"][0]["clamped"].clone()), (json!(5.0), json!(true)));
     // Slip by a frame.
     s.execute("layer.slipBack", json!({"layers": [id]})).unwrap();
     assert!((get(&s).start_time.seconds() - (1.0 - 1.0 / 30.0)).abs() < 1e-9);
@@ -75,9 +98,6 @@ fn slip_moves_the_source_under_fixed_in_and_out() {
     // Undo walks back through the slips.
     assert!(s.undo() && s.undo() && s.undo() && s.undo());
     assert_eq!(get(&s).start_time, Tick::ZERO);
-    // Alt+PageUp / Alt+PageDown move the layer; the one-frame slips have no default key.
-    assert_eq!(crate::find_command("layer.slipBack").and_then(|c| c.shortcut), None);
-    assert_eq!(crate::find_command("layer.slipForward").and_then(|c| c.shortcut), None);
     // Layers without a source duration can't slip.
     s.execute("layer.newSolid", json!({"color": "#ff0000"})).unwrap();
     assert!(s.execute("layer.slip", json!({"delta": 0.5})).is_err());

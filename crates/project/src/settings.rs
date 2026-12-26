@@ -1,10 +1,10 @@
 use super::item::{ItemId, LayerId};
-use super::*;
+use super::{BTreeMap, ColorSpace, Deserialize, Label, Serialize, Tick};
 
 /// The project file schema. 2: effects on layers without a source rectangle (shape, text)
 /// measure positions from the top-left of their comp-sized bounds (effect space), not from
 /// the layer's origin; projects from schema 1 are converted when opened (#227).
-pub const SCHEMA_VERSION: u32 = 2;
+pub use craft_ecproj_format::SCHEMA_VERSION;
 
 /// The first schema in which effect positions are in effect space (see [`SCHEMA_VERSION`]).
 pub const SCHEMA_EFFECT_SPACE: u32 = 2;
@@ -12,19 +12,19 @@ pub const SCHEMA_EFFECT_SPACE: u32 = 2;
 /// The EffectCraft version, written into project files as `savedBy`.
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// The EffectCraft version that wrote a project file (its `savedBy`), when it says.
+/// The EffectCraft version that wrote a project file (its `savedBy`), when it says, also for a
+/// project whose schema is newer than [`SCHEMA_VERSION`].
 pub fn saved_by(text: &str) -> Option<String> {
-    #[derive(Deserialize)]
-    struct Meta {
-        #[serde(rename = "savedBy", default)]
-        saved_by: Option<String>,
+    match craft_ecproj_format::Head::read(text) {
+        Ok(head) => head.saved_by,
+        Err(craft_ecproj_format::ReadError::TooNew { saved_by, .. }) => saved_by,
+        Err(_) => None,
     }
-    serde_json::from_str::<Meta>(text).ok()?.saved_by
 }
 
-/// The compositions that were open when a project file was saved and their current times
-/// (`activeComp`, `openComps` and `compTimes` next to `savedBy`), so it reopens where it was left
-/// (#748, #1714). Editor state rather than project
+/// The compositions that were open when a project file was saved, their current times and their
+/// 3D views (`activeComp`, `openComps`, `compTimes`, `views3d` and `viewLayout` next to
+/// `savedBy`), so it reopens where it was left (#748, #1714). Editor state rather than project
 /// content: opening a comp doesn't make the project unsaved, and it isn't part of
 /// [`Project`]. Older files have none; older versions ignore it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -40,6 +40,13 @@ pub struct SavedView {
     /// at 0, where its layers may not have started yet (#1714).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub comp_times: BTreeMap<ItemId, Tick>,
+    /// Each comp's 3D views (`views3d`): the view of the main view and of each extra view of the
+    /// layout, and the view cameras that were moved, as the engine writes them (opaque here).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub views3d: BTreeMap<ItemId, serde_json::Value>,
+    /// How many views the viewer showed (`viewLayout`: 1, 2 or 4; the engine leaves out 1).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub view_layout: Option<u8>,
 }
 
 /// The view a project file was saved with ([`SavedView`]); empty for older files. Values that
@@ -53,6 +60,10 @@ pub fn saved_view(text: &str) -> SavedView {
         open_comps: Option<serde_json::Value>,
         #[serde(rename = "compTimes", default)]
         comp_times: Option<serde_json::Value>,
+        #[serde(default)]
+        views3d: Option<serde_json::Value>,
+        #[serde(rename = "viewLayout", default)]
+        view_layout: Option<serde_json::Value>,
     }
     let Ok(m) = serde_json::from_str::<Meta>(text) else { return SavedView::default() };
     SavedView {
@@ -67,6 +78,12 @@ pub fn saved_view(text: &str) -> SavedView {
             .as_ref()
             .and_then(serde_json::Value::as_object)
             .map_or_else(BTreeMap::new, |o| o.iter().filter_map(|(k, v)| Some((ItemId(k.parse().ok()?), Tick(v.as_i64()?)))).collect()),
+        views3d: m
+            .views3d
+            .as_ref()
+            .and_then(serde_json::Value::as_object)
+            .map_or_else(BTreeMap::new, |o| o.iter().filter_map(|(k, v)| Some((ItemId(k.parse().ok()?), v.clone()))).collect()),
+        view_layout: m.view_layout.as_ref().and_then(serde_json::Value::as_u64).and_then(|n| u8::try_from(n).ok()).filter(|n| matches!(n, 1 | 2 | 4)),
     }
 }
 
@@ -116,9 +133,6 @@ impl BitDepth {
             BitDepth::Bpc16 => BitDepth::Bpc32,
             BitDepth::Bpc32 => BitDepth::Bpc8,
         }
-    }
-    pub fn is_float(self) -> bool {
-        self == BitDepth::Bpc32
     }
     /// Quantisation levels per channel of the integer depths (8 bpc: 255; 16 bpc: 32768, After
     /// Effects' "15 + 1" bit range), `None` for 32 bpc float.
